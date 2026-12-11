@@ -49,13 +49,14 @@ Tools are writer-only unless noted:
 
 | Tool | What it does |
 |---|---|
-| `whs_login` | Log a test worker in. An existing server session resumes at its last page (`resumed`). A failed login is never retried: repeated failures disable the worker. |
+| `whs_login` | Log in or resume a test worker. Pass `expected_warehouse` to verify its active warehouse. Failed authentication is never retried. |
 | `whs_screen` (reader) | App mode: the last returned page, without a server call. Form mode: first collect an outstanding single-step result/error for this worker; otherwise read the form. |
 | `whs_log` (reader) | The worker's readable step log, newest last (`lines`, default 60): what was set and pressed, and the page that came back. |
-| `whs_submit` | Fill enabled fields and press one button; returns the next page. Read-only or unknown fields are refused before anything is sent. |
+| `whs_scenario_receipt` (writer) | Read the worker's active or latest collected scenario by worker and optional run ID. |
+| `whs_submit` | Fill enabled fields and optionally press a button. A button press returns D365's next page. Unknown and read-only fields are refused locally. |
 | `whs_logoff` | Cancel/Back/Leave to the main menu and log off. `retry_later`: the logoff names are still being looked up; call again in a few seconds. |
-| `whs_run_scenario` | A list of steps (`values`, `press`, `expect`); one line per step, stops at the first mismatch. A run that outlasts the call (the Pond's 30 s) answers `status: running` with `steps_done`; the worker is busy until `whs_wait` collects it. |
-| `whs_wait` | The result of a running `whs_run_scenario` (or `running` again); each result is collected once (calls waiting for the same run at the same moment all get it; a newer run is never touched). While `whs_login`/`whs_submit`/`whs_logoff` runs for a worker, a scenario for it is refused as `busy`. |
+| `whs_run_scenario` | A list of steps (`values`, `press`, `expect`); one line per step, stops at the first mismatch. A run that outlasts the call (the Pond's remaining foreground budget) answers `status: running` with `steps_done`; the worker is busy until `whs_wait` collects it. |
+| `whs_wait` | Collect the pending scenario result or get `status: running` again. Once collected, this returns the same retained summary as `whs_scenario_receipt` if available. |
 
 A page comes back compact: `page` (Login, Menu, Default, ...), `title`,
 `step` (`id`, `title`), `message` (`kind` error or info, `text`), and either
@@ -101,10 +102,16 @@ duration in milliseconds and the names/titles found or the error to the
 worker's step log (`whs_log`), including background completion.
 Request URLs, response bodies and tokens are omitted.
 
-Logoff waits at most 8 seconds for the names. If no lookup has answered by
+On a WHS error page, a visible Process Guide `CancelExitProcess` and the
+standard `Back` and `Log off` menu buttons can lead out while discovery runs.
+Each press is followed by a page read. Logoff reports success when D365
+returns to Login.
+
+When discovery is needed, logoff waits at most 8 seconds for the names. If no lookup has answered by
 then (typically right after a D365 start, when the first OData call is slow),
-`whs_logoff` answers the refusal `retry_later`: nothing was pressed, the
-session and page stay as they were, and the lookup goes on in the background.
+`whs_logoff` answers the refusal `retry_later`: the session and current page stay available while the
+lookup runs in the background. If recovery already navigated to a different page,
+the result describes the current page.
 Call `whs_logoff` again a few seconds later; it uses the cached answer. A
 failed lookup is not a `retry_later`: logoff then uses the configured and
 English names below.
@@ -128,11 +135,32 @@ names found, lookup outcome, configured names, English labels tried and
 buttons present on the page. It does not mean the server session ended;
 the next login may resume it.
 
+When Cancel returns the same work page with a D365 error, logoff returns
+`stuck_server_state` with the page and its message. In form mode the simulator
+cannot distinguish message severity, so this code reports the repeated work page
+and the visible message. Stop retrying that worker. For example, completing a
+work line in the web client while its put step is open can block Cancel.
+Take the device off the work before completing the line in the web client.
+
+Use another worker or ask an operator to review **Warehouse management > Inquiries
+and reports > Mobile device logs > Work user sessions**. The standard **Kill
+session** action targets the selected worker and can unlock other eligible
+open or in-process work held by that worker in the warehouse. Review those
+assignments before confirming. Ordinary `whs_logoff` only walks the device UI.
+
 The discovery and page-side fetch have fake coverage. Real D365 acceptance
 of the enum filter and signed-in page fetch remains required before treating
 this path as live-verified.
 
 ## Waiting for a result
+
+Scenario replies include `run_id` and `started_at`. If a reply is lost, use
+`whs_scenario_receipt(worker=...)` to find the active or latest collected run. The receipt is
+scoped to that worker and an optional `run_id` selects it explicitly. Receipt reads leave the
+original result available to `whs_wait`. The receipt shows step status and marks an outstanding
+attempt as `effect: "unknown"`. It omits submitted values, notes and messages.
+The service retains the latest collected receipt per worker for up to 24 hours and at most
+128 collected worker receipts. A restart clears them, so a missing receipt leaves the outcome unknown.
 
 Use the collector that owns the outstanding operation:
 
@@ -178,6 +206,29 @@ App mode calls `WHSMobileAppServices/WHSMobileAppService/getNextFormHandHeld`.
 - **The page is echoed.** The client sends back the page it received with
   only editable fields changed; anything else is rejected as
   `REQUEST_XML_TAMPERING` (the session survives it).
+- **Inputs without a button.** App mode stages inputs on the current page
+  without contacting D365. `whs_submit` and `whs_screen` show them in
+  `staged_values`. A later button press sends those inputs and any values
+  supplied with the press, which take precedence. Back, Cancel and Log off
+  discard staged values. A dispatched request consumes its staged values,
+  including when its reply is lost. Login starts with no staged inputs.
+- **Combobox readback.** Use an exact value offered by the current page.
+  The selected value comes from the server's `selected` field. Its editable
+  `data` can contain choices or echo a submitted value on an error page.
+  Scenario field checks read the selected value or, before dispatch, the staged
+  input. The transcript identifies steps that stage fields locally. After a
+  dispatch, `choice_readback` shows the requested and selected values for
+  submitted comboboxes. Its state is `matched`, `different`, or `unavailable`
+  when the new page supplies no usable selection. Readback describes the
+  selection and the page message reports the work outcome.
+- **Status change.** Scan the location or license plate first. Set To Status
+  (`InventStatusId`) on the next applicable step (for example UOM for a
+  license plate). App mode echoes the selected read-only From Status on UOM
+  and Confirmation. On Confirmation it also submits the selected To Status
+  when no explicit To Status is supplied. D365 can complete a license-plate
+  change from UOM and return to Scan location or license plate with
+  `message.kind: info` and `Work Completed`. Press the extra OK only when
+  D365 returns a Confirmation screen.
 - **Messages** come in the page, not as errors: "Product cannot be received"
   is `message.kind = error`, "Work Completed" is `info`.
 - **Lost replies.** If a step's reply is lost (timeout) or the server rejects
@@ -272,6 +323,15 @@ cannot be copied between users in the database.
   "step_timeout": 300
 }
 ```
+
+Set `expected_warehouse` to assert the worker's active warehouse by ID. A match
+returns `warehouse` and `warehouse_verified: true`. App mode uses the warehouse
+on D365's returned page. Form mode reads the selected warehouse in the standard
+Change Warehouse picker and cancels back to the same Main Menu. The check reports
+`conflict` with reason `warehouse_mismatch` or `warehouse_unverified` if D365
+reports another ID or the active warehouse cannot be verified. A failed check
+can leave the worker logged in. Use `whs_screen` to inspect that page and
+`whs_logoff` when done.
 
 `company` is optional: there is no built-in one. Without it every `whs_login` must name its company
 (otherwise `no_company`, refused before anything reaches D365).

@@ -22,6 +22,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from boring_registry import FOREGROUND_REQUEST_SECONDS
+
 from . import execs
 from . import JOB_RETENTION_SECONDS as RETENTION_SECONDS
 from boring_service_kit.outcomes import Failed, Refused
@@ -30,7 +32,7 @@ from boring_service_kit.process import Tree
 from .job_lifecycle import ProcessJobs
 
 TIMEOUT_MAX = 86_400.0
-WAIT_MAX = 60.0
+WAIT_MAX = FOREGROUND_REQUEST_SECONDS
 OUTPUT_STREAMS = ("stdout", "stderr")
 OUTPUT_LINES_DEFAULT = 100
 OUTPUT_LINES_MAX = 2000
@@ -186,29 +188,32 @@ class Jobs(ProcessJobs[Job]):
     def status(self, job_id: str) -> dict[str, Any]:
         return self._get(job_id).status()
 
-    def wait(self, job_ids: list[str], wait_seconds: float = 30.0) -> dict[str, Any]:
-        """Wait for settlement; unknown IDs are per-job refusals, not a failed wait."""
+    def wait(self, job_ids: list[str], wait_seconds: float = 30.0, mode: str = "all") -> dict[str, Any]:
+        """Wait on completion notifications from the job watchers."""
         check_wait(job_ids, wait_seconds)
+        if mode not in ("all", "any"):
+            raise Refused("invalid_request", "mode must be all or any")
         started = time.monotonic()
-        deadline = started + wait_seconds
-        records, answers = [], []
-        for job_id in job_ids:
-            try:
-                job = self._get(job_id)
-            except Refused as refusal:
-                records.append(None)
-                answers.append({"job_id": job_id, "refusal": refusal.as_data()})
-            else:
-                records.append(job)
-                answers.append(None)
-        for job in records:
-            if job is not None:
-                job.done.wait(max(0.0, deadline - time.monotonic()))
-        settled = all(job is None or job.done.is_set() for job in records)
-        return {"jobs": [job.status() if job is not None else answer
-                         for job, answer in zip(records, answers)],
-                "settled": settled, "wait_expired": not settled,
-                "elapsed_seconds": round(time.monotonic() - started, 3)}
+        records: list[Job | None] = []
+        refusals: dict[str, dict[str, Any]] = {}
+        with self._changed:
+            for job_id in job_ids:
+                try:
+                    records.append(self._get(job_id))
+                except Refused as refusal:
+                    records.append(None)
+                    refusals[job_id] = {"job_id": job_id, "refusal": refusal.as_data()}
+
+            def ready() -> bool:
+                states = (job is None or job.done.is_set() for job in records)
+                return any(states) if mode == "any" else all(states)
+
+            reached = self._changed.wait_for(ready, max(0.0, started + wait_seconds - time.monotonic()))
+            statuses = [job.status() if job is not None else refusals[key] for key, job in zip(job_ids, records)]
+            finished = dict.fromkeys(job.job_id for job in records if job is not None and job.done.is_set())
+            return {"jobs": statuses, "finished": list(finished), "wait_expired": not reached,
+                    "settled": all(job is None or job.done.is_set() for job in records),
+                    "elapsed_seconds": round(time.monotonic() - started, 3)}
 
     def output(self, job_id: str, stream: str = "stdout", tail_lines: int | None = None,
                start_line: int | None = None, line_count: int = OUTPUT_LINES_DEFAULT) -> dict[str, Any]:

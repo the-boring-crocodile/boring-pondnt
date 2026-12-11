@@ -42,6 +42,9 @@ class LookupPending(Exception):
             f"(it may take up to {LOOKUP_SECONDS} s right after a D365 start); nothing was pressed and "
             "the session is kept; call whs_logoff again in a few seconds")
 
+    def during_exit(self, moved: bool) -> str:
+        return str(self).replace("nothing was pressed", "the worker was navigated to the current page") if moved else str(self)
+
 
 def configured_buttons(value: object) -> list[str]:
     if not isinstance(value, list) or any(not isinstance(n, str) or not n.strip() for n in value):

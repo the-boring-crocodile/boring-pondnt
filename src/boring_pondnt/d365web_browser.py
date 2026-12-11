@@ -31,6 +31,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 EDGE_PATHS = (
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
@@ -237,8 +238,21 @@ OEM_KEYS = {  # punctuation -> (code, windowsVirtualKeyCode) on a US layout
 }
 
 
+def same_origin(url: str, site: str) -> bool:
+    def origin(value: str) -> tuple:
+        parts = urlsplit(value)
+        default = {"https": 443, "http": 80}.get(parts.scheme)
+        return parts.scheme, parts.hostname, parts.port if parts.port is not None else default
+    try:
+        return bool(site) and origin(site) == origin(url)
+    except ValueError:
+        return False
+
+
 class Page:
     """One tab, attached as a flat session. Tracks in-flight network requests for the busy-wait."""
+
+    input_site: str | None = None
 
     def __init__(self, conn: Connection, target_id: str) -> None:
         self.conn, self.target_id = conn, target_id
@@ -290,7 +304,13 @@ class Page:
         return self.evaluate("location.href") or ""
 
     # input, like a person
+    def _check_input_site(self, *, before_action: bool = True) -> None:
+        if self.input_site and not same_origin(self.url(), self.input_site):
+            raise BrowserError("unexpected_page", "The controlled tab is outside the configured D365 site.",
+                               before_action=before_action)
+
     def click(self, x: float, y: float) -> None:
+        self._check_input_site()
         for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
             self.send("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, "button": "left",
                                                    "clickCount": 1 if kind != "mouseMoved" else 0})
@@ -301,7 +321,8 @@ class Page:
 
     def type_text(self, text: str) -> None:
         """Typed character by character as key events with text (fires the page's key handlers)."""
-        for char in text:
+        for index, char in enumerate(text):
+            self._check_input_site(before_action=index == 0)
             self.send("Input.dispatchKeyEvent", {"type": "keyDown", "text": char, "unmodifiedText": char, "key": char})
             self.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": char})
 
@@ -323,13 +344,16 @@ class Page:
             key = name
         else:
             raise BrowserError("cdp_error", f"unknown key {name!r}", before_action=True)
+        self._check_input_site()
         base = {"key": key, "code": code, "windowsVirtualKeyCode": vk, "modifiers": modifiers}
         self.send("Input.dispatchKeyEvent", {"type": "rawKeyDown", **base})
         self.send("Input.dispatchKeyEvent", {"type": "keyUp", **base})
 
+    def screenshot_bytes(self) -> bytes:
+        return base64.b64decode(self.send("Page.captureScreenshot", {"format": "png"})["data"])
+
     def screenshot(self, path: Path) -> Path:
-        data = self.send("Page.captureScreenshot", {"format": "png"})["data"]
-        path.write_bytes(base64.b64decode(data))
+        path.write_bytes(self.screenshot_bytes())
         return path
 
     def accessibility_tree(self) -> list[dict]:
@@ -395,15 +419,19 @@ def profile_of(command: str) -> str | None:
     return found
 
 
-def check_profile(conn: "Connection", profile_dir: Path) -> bool | None:
+def check_profile(conn: "Connection", profile_dir: Path, *, require_profile: bool = False) -> bool | None:
     """Refuse (closing the connection) an Edge that runs another profile. Returns headless (None: unknown)."""
     try:
         command = conn.send("SystemInfo.getInfo").get("commandLine")
     except BrowserError:
-        return None  # cannot tell: an Edge that does not answer this is not refused for it
-    if not isinstance(command, str) or not command.strip():
+        command = None
+    dir_ = profile_of(command) if isinstance(command, str) else None
+    if require_profile and not dir_:
+        conn.close()
+        raise BrowserError("foreign", "cannot establish which Edge profile owns the debugging port")
+    if not command:
         return None
-    dir_ = profile_of(command)  # before shlex: an apostrophe in a path must not skip this check
+    # Compare before shlex: an apostrophe in a path must not skip this check.
     if dir_ is not None and not _same_dir(dir_, profile_dir):
         conn.close()
         raise BrowserError("foreign", "the Edge on that debugging port uses another profile")
@@ -451,7 +479,7 @@ class Browser:
                     with urllib.request.urlopen(f"http://127.0.0.1:{int(port)}/json/version", timeout=1) as response:
                         conn = Connection(json.loads(response.read())["webSocketDebuggerUrl"])
                     try:
-                        check_profile(conn, profile_dir)  # the port may answer from another Edge, not ours
+                        check_profile(conn, profile_dir, require_profile=True)  # a fixed port can belong to another Edge
                     except BrowserError:
                         process.kill()
                         raise
@@ -469,7 +497,7 @@ class Browser:
             ws = json.loads(response.read())["webSocketDebuggerUrl"]
         browser = cls(None, Connection(ws), Path(profile_dir))
         # someone else's Edge on that port: never drive (or later close) it; unknown mode is reported
-        browser.headless = check_profile(browser.conn, Path(profile_dir))
+        browser.headless = check_profile(browser.conn, Path(profile_dir), require_profile=True)
         return browser
 
     def version(self) -> dict:
@@ -483,11 +511,23 @@ class Browser:
         target = self.conn.send("Target.createTarget", {"url": url})["targetId"]
         return Page(self.conn, target)
 
+    def close_page(self, page: Page) -> None:
+        if page.conn is not self.conn:
+            raise ValueError("page belongs to another browser")
+        try:
+            closed = self.conn.send("Target.closeTarget", {"targetId": page.target_id})
+            if closed.get("success") is False:
+                raise BrowserError("cdp_error", "could not close the browser tab")
+        finally:
+            with self.conn.lock:
+                self.conn.listeners.pop(page.session, None)
+
     def close(self) -> None:
         try:
             self.conn.send("Browser.close", timeout=5)
         except BrowserError:
-            pass
+            if self.process is None:
+                raise BrowserError("close_unverified", "Edge did not acknowledge closing the attached browser") from None
         self.conn.close()
         if self.process is not None:
             try:

@@ -56,6 +56,13 @@ Visual Studio connects to a server that signs people in itself.
 
 ## Visual Studio habits
 
+Before editing model files, check whether VS is running with the model's
+solution open. In that session use the VS/Copilot tools. VS keeps its own
+buffers, project membership and designer state, so it can miss external
+edits and overwrite them on save. For a model developed without VS, use
+pondNT's file, build, best-practice and sync tools and keep the same metadata
+checks. See the [handbook workflow](../handbook/visualstudio.md).
+
 - **A failed or half-done sign-in sticks to the server name.** Retrying,
   even after restarting Visual Studio, did nothing. **Renaming the server**
   in `.mcp.json` made Visual Studio start fresh (new registration, new

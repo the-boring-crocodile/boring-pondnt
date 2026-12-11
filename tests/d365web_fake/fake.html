@@ -86,9 +86,17 @@
     const fresh = target.cloneNode(false);  // drops the old listeners with the rows
     target.replaceWith(fresh);
     const rows = filter ? LINES.filter(r => r[filter[0]] === filter[1]) : LINES;
+    fresh.setAttribute('aria-rowcount', String(rows.length + 1));
     grid(fresh, LINE_COLUMNS, rows, ['9', 'GHOST', '0'], true);
   }
   renderLines(null);
+  const lineModel = {
+    getActiveRowAriaNumber() {
+      const row = document.querySelector('#lines [aria-rowindex][aria-selected=true]');
+      return row ? Number(row.getAttribute('aria-rowindex')) : -1;
+    }
+  };
+  window.$dyn.context = el => el.id === 'lines' ? lineModel : null;
 
   // quick filter: typing offers one option per column; clicking one filters; Enter on empty clears
   const qf = document.getElementById('qf');
@@ -118,6 +126,10 @@
     document.body.appendChild(d); return d; };
   document.getElementById('tipbtn').addEventListener('click', () => {
     const tip = cover(document.getElementById('glp'), `<div class="qtip qtip-default whatsNew" id="qtip-fake-whatsNewTip"><div class="qtip-content">Save queries to these views</div></div>`);
+    const learn = el(`<a href="#fixture-documentation">Learn more</a>`);
+    learn.style.cssText = 'position:absolute;left:4px;bottom:4px';
+    learn.addEventListener('click', event => {event.preventDefault(); window.fixtureHelpClicked = true;});
+    tip.appendChild(learn);
     const ok = el(`<button type="button">Got it!</button>`); ok.style.cssText = 'position:absolute;right:4px;bottom:4px';
     ok.addEventListener('click', () => tip.remove()); tip.appendChild(ok);
   });
@@ -405,6 +417,77 @@
       if (step) later(150, () => show(...step()));
     });
     show('login');
+  }
+  const openCase = new URLSearchParams(location.search).get('mi');
+  if (['DemoMissingDisplay', 'DemoBusyMissingDisplay', 'DemoLaunchPrompt'].includes(openCase)) {
+    const bad = openCase !== 'DemoLaunchPrompt';
+    if (openCase === 'DemoBusyMissingDisplay') busyUntil = Infinity;
+    const box = el(`<div class="dialog" role="dialog" data-dyn-formname="SysBoxForm"
+      style="width:360px;height:120px;left:460px;top:100px">
+      <div data-dyn-role="MessageBox">
+        <span role="img" class="${bad ? 'Error-symbol' : 'Warning-symbol'}">Message</span>
+        <span class="titleField">${bad ? 'Menu item DemoMissingDisplay does not exist' : 'Open this form?'}</span>
+        <div data-dyn-role="CommandButton" data-dyn-controlname="Close"><button type="button">Close</button></div>
+      </div></div>`);
+    box.querySelector('button').addEventListener('click', () => { busyUntil = 0; box.remove(); });
+    document.body.appendChild(box);
+  }
+
+  if (['DemoBusyPressError', 'DemoIdlePressError', 'DemoPressWarning', 'DemoHiddenPressError'].includes(openCase)) {
+    const run = el(`<div class="dialog" role="dialog" data-dyn-formname="DemoRun" style="left:460px">
+      <button type="button" data-dyn-role="CommandButton" data-dyn-controlname="OkButton">OK</button></div>`);
+    const button = run.querySelector('button');
+    window.errorPresses = 0;
+    function submit() {
+      window.errorPresses++;
+      run.remove();
+      const box = el(`<div class="dialog" role="alertdialog" data-dyn-formname="SysBoxForm" style="left:460px">
+        <div data-dyn-role="MessageBox">
+          <span role="img" class="${openCase === 'DemoPressWarning' ? 'Warning-symbol' : 'Error-symbol'}">Message</span>
+          <div class="titleField">You've received multiple errors</div>
+          <div hidden>Collapsed internal detail</div>
+          <div>${'Reported diagnostics. '.repeat(24)}Menu item inventabcupdate could not be opened</div>
+          <div>Operation canceled</div>
+          <div data-dyn-role="Input" data-dyn-controlname="Password"><input type="password" value="lab-secret"></div>
+          <div data-dyn-role="StaticText" data-dyn-controlname="LabSecret">rendered-secret</div>
+          <button type="button" data-dyn-role="CommandButton" data-dyn-controlname="Close">Close</button>
+        </div></div>`);
+      if (openCase === 'DemoBusyPressError') document.getElementById('main').setAttribute('aria-busy', 'true');
+      box.hidden = openCase === 'DemoHiddenPressError';
+      box.querySelector('button').onclick = () => {
+        document.getElementById('main').removeAttribute('aria-busy');
+        box.remove();
+      };
+      document.body.appendChild(box);
+    }
+    const context = $dyn.context;
+    $dyn.context = e => e === button ? {_typeName: 'CommandButton', Clicked: submit} : context?.(e);
+    $dyn.callFunction = (fn, owner, args) => fn.apply(owner, args);
+    button.onclick = submit;
+    document.body.appendChild(run);
+  }
+
+  if (['DemoDropDialog', 'DemoDropDialogIgnored', 'DemoDropDialogWrong', 'DemoDropDialogAmbiguous'].includes(openCase)) {
+    const button = el('<button id="hold-trigger" type="button" data-dyn-role="DropDialogButton" ' +
+      'data-dyn-controlname="VendorHold" aria-expanded="false" aria-controls="other-id hold-popup">On hold</button>');
+    document.getElementById('main').prepend(button);
+    const context = $dyn.context;
+    $dyn.context = e => e === button ? {_typeName:'DropDialogButton', Clicked: () => window.modelClicks++} : context(e);
+    $dyn.callFunction = (fn, owner, args) => fn.apply(owner, args);
+    window.modelClicks = window.holdClicks = 0;
+    button.addEventListener('click', () => {
+      window.holdClicks++;
+      if (openCase === 'DemoDropDialogIgnored') return;
+      button.setAttribute('aria-expanded', 'true');
+      const popup = el('<div class="dialog" role="dialog" data-dyn-role="DropDialogPopup" ' +
+        'data-dyn-formname="VendOnHoldUpdate" style="left:430px;top:100px;height:80px">' +
+        '<span class="titleField">Vendor hold</span><button data-dyn-role="CommandButton" data-dyn-controlname="Apply">Apply</button></div>');
+      popup.id = openCase === 'DemoDropDialogWrong' ? 'unrelated-popup' : 'hold-popup';
+      document.body.appendChild(popup);
+      if (openCase === 'DemoDropDialogAmbiguous') {
+        document.body.appendChild(el('<button id="other-hold" data-dyn-role="DropDialogButton" aria-expanded="true">Other</button>'));
+      }
+    });
   }
 </script>
 </body></html>

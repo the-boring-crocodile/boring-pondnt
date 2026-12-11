@@ -71,9 +71,14 @@ def test_step_log_lines_mask_passwords():
     login = whsform.page_from_form({"caption": "Login", "controls": [
         {"name": "UserId", "role": "Input", "value": "WHSAPP05", "label": "User ID"},
         {"name": "Password", "role": "Input", "value": "1"},
+        {"name": "Code", "role": "Input", "value": "fixture-form-value", "password": True},
         {"name": "Login", "role": "CommandButton", "text": "Login"}]})
     text = "\n".join(whsform.describe_page(login))
     assert "User ID [UserId]: WHSAPP05" in text and "[Password]: ***" in text and ": 1" not in text
+    assert "[Code]: ***" in text and "fixture-form-value" not in text
+    assert whsform.public(login)["fields"]["Code"] == "***"
+    assert check(login, {"fields": {"Code": "fixture-form-value"}}) == ([], [])
+    assert check(login, {"fields": {"Code": "other"}})[0] == ["field Code: value differs (redacted)"]
     assert whsform.describe_values({"Password": "1", "DemoScanId": "X"}, login) == "{[Password]: ***, [DemoScanId]: X}"
     work = "\n".join(whsform.describe_page(whsform.page_from_form(S1_ERROR)))
     assert work.startswith('  -> work "Demo receiving" (form)') and "message: No inbound document found" in work

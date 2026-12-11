@@ -105,7 +105,16 @@ def test_run_in_the_background_is_a_job(server):
     assert any("Password=***" in line for line in done["tail"])
 
 
-def test_dry_runs_show_the_command_masked(server):
+def test_dry_runs_show_the_command_masked(server, monkeypatch):
+    session = server._d365_session
+    original_call = session.call
+    commands = []
+
+    def record(script, **kwargs):
+        commands.append(script)
+        return original_call(script, **kwargs)
+
+    monkeypatch.setattr(session, "call", record)
     for tool, args in (("d365_build", {"module": "ContosoExt", "dry_run": True}),
                        ("d365_db_sync", {"modules": ["ContosoExt"], "dry_run": True}),
                        ("d365_db_sync", {"dry_run": True}),
@@ -113,6 +122,16 @@ def test_dry_runs_show_the_command_masked(server):
         is_error, data = call(server, tool, args)
         assert not is_error and data["dry_run"] is True
         assert "SyncEngine.exe" in data["command"] and "Password=***" in data["command"]
+        if tool != "d365_db_sync":
+            folder = server._d365_jobs.folder / "managed" / "JOB_ID" / "diagnostics" / args["module"]
+            assert str(folder / args["module"]) in data["command"]
+            assert "JOB_ID" in data["note"]
+            quoted = commands[-1].split(" -LogPath ", 1)[1].removesuffix(" -OutputCommandOnly")
+            temporary = Path(quoted[1:-1].replace("''", "'"))
+            assert temporary.name.startswith("pondnt-d365-preview-")
+            assert not temporary.exists() and not folder.exists()
+        else:
+            assert "JOB_ID" not in commands[-1]
 
 
 def test_names_are_checked_before_powershell_sees_them(server):
@@ -135,12 +154,120 @@ def test_build_job_runs_and_its_log_is_masked(server):
     assert listing["jobs"][0]["job_id"] == started["job_id"]
 
 
+def test_job_results_bind_builds_and_checks_to_their_own_files(server, monkeypatch):
+    requests = [("d365_build", {"module": "ContosoExt"}),
+                ("d365_build", {"module": "ContosoExt", "include_reports": True}),
+                ("d365_best_practice", {"module": "ContosoExt", "model": "Model"})]
+    started = [call(server, tool, args)[1]["job_id"] for tool, args in requests]
+    for job_id in started:
+        is_error, done = call(server, "d365_job", {"job_id": job_id, "wait_seconds": 15})
+        assert not is_error and done["state"] == "completed"
+    # The bound path must not query PowerShell or fall back to a package result.
+    def fail_lookup(*args, **kwargs):
+        raise AssertionError("a job result must not query the installed package")
+    with monkeypatch.context() as bound:
+        bound.setattr(server._d365_session, "call", fail_lookup)
+        for job_id, kind in zip(started, ["compile", "compile", "best_practice"]):
+            is_error, result = call(server, "d365_results", {"job_id": job_id})
+            assert not is_error and result["settled"] and result["kind"] == kind
+            assert result["job_id"] == job_id and result["module"] == "ContosoExt"
+            assert result["job_state"] == "completed" and result["exit_code"] == 0
+            assert not result["timed_out"]
+            assert result["rows"][0]["message"] == job_id
+            assert job_id in Path(result["file"]).parts
+        for args in ({"job_id": "unknown"}, {"job_id": started[0], "kind": "best_practice"},
+                     {"job_id": started[0], "module": "Other"}, {"job_id": started[0], "kind": "sync"}):
+            is_error, result = call(server, "d365_results", args)
+            assert is_error and result["code"] == "not_found"
+    is_error, latest = call(server, "d365_results", {"module": "ContosoExt"})
+    assert not is_error and "not proof" in latest["note"] and "job_id" not in latest
+    assert latest["rows"][0]["message"] in started[:2]
+
+
+def test_job_results_report_running_empty_and_other_jobs(server, monkeypatch):
+    _, started = call(server, "d365_build", {"module": "SlowJob"})
+    try:
+        is_error, pending = call(server, "d365_results", {"job_id": started["job_id"]})
+        assert not is_error and not pending["settled"] and "partial" in pending["note"]
+        assert "file" not in pending
+    finally:
+        call(server, "d365_job", {"job_id": started["job_id"], "stop": True})
+    job = server._d365_jobs._get(started["job_id"])
+    monkeypatch.setattr(job, "cleanup_error", "cleanup failed")
+    is_error, unconfirmed = call(server, "d365_results", {"job_id": started["job_id"]})
+    assert not is_error and not unconfirmed["settled"] and not unconfirmed["cleanup_confirmed"]
+    assert "cleanup could not be confirmed" in unconfirmed["note"] and "file" not in unconfirmed
+    for tool, arguments, expected in (
+            ("d365_build", {"module": "NoDiagnostics"}, "no retained diagnostics"),
+            ("d365_db_sync", {}, "no build or best-practice diagnostics")):
+        _, job = call(server, tool, arguments)
+        call(server, "d365_job", {"job_id": job["job_id"], "wait_seconds": 15})
+        is_error, result = call(server, "d365_results", {"job_id": job["job_id"]})
+        assert is_error and result["code"] == "not_found" and expected in result["message"]
+        if tool == "d365_build":
+            assert "d365_job" in result["message"] and result["job_state"] == "completed"
+
+
+def test_job_list_reports_raw_builds_and_their_source(fake_ps, tmp_path, monkeypatch, request):
+    records = tmp_path / "PackagesLocalDirectory" / "InstallationRecords"
+    records.mkdir(parents=True)
+    application = "dynamicsax-applicationsuite-compile.10.0.2790.46"
+    platform = "DynamicsAX-ApplicationPlatform-develop.7.0.8199.32"
+    for record in (application, platform, "dynamicsax-unrelated.10.0.1"):
+        (records / record).mkdir()
+
+    monkeypatch.setenv("FAKE_PS_METADATA_DIR", str(records.parent))
+    server = ready_server(fake_ps, tmp_path)
+    request.addfinalizer(server._d365_close)
+    def ps_must_stay_idle(*args, **kwargs):
+        raise AssertionError("job listings must not use the shared PowerShell command queue")
+    monkeypatch.setattr(server._d365_session, "call", ps_must_stay_idle)
+    is_error, data = call(server, "d365_job")
+    assert not is_error and data["jobs"] == []
+    facts = data["installed_builds"]
+    assert facts["directory"] == str(records) and "MetaDataDir / InstallationRecords" in facts["source"]
+    assert facts["application"] == {"status": "found", "build": "10.0.2790.46", "records": [application]}
+    assert facts["platform"] == {"status": "found", "build": "7.0.8199.32", "records": [platform]}
+
+    (records / platform).rmdir()
+    invalid = records / "dynamicsax-applicationsuite-develop.invalid"
+    invalid.mkdir()
+    _, data = call(server, "d365_job")
+    assert data["installed_builds"]["application"] == {
+        "status": "ambiguous", "builds": ["10.0.2790.46"], "records": [application],
+        "unrecognized_records": [invalid.name],
+    }
+    (records / application).rmdir()
+    _, data = call(server, "d365_job")
+    assert data["installed_builds"]["application"]["status"] == "unrecognized"
+    assert "build" not in data["installed_builds"]["application"]
+    invalid.rmdir()
+    (records / application).mkdir()
+    (records / "dynamicsax-applicationsuite-develop.10.0.2780.17").mkdir()
+    _, data = call(server, "d365_job")
+    assert data["installed_builds"]["platform"] == {"status": "missing"}
+    assert data["installed_builds"]["application"]["status"] == "ambiguous"
+    assert "build" not in data["installed_builds"]["application"]
+
+    records.rename(records.with_name("absent"))
+    _, data = call(server, "d365_job")
+    assert data["installed_builds"]["status"] == "missing"
+    records.write_text("unreadable as a directory")
+    _, data = call(server, "d365_job")
+    assert data["installed_builds"]["status"] == "unreadable"
+
+    monkeypatch.setattr(server._d365_session, "state", {"state": "loading"})
+    _, data = call(server, "d365_job")
+    assert data["installed_builds"]["status"] == "unavailable"
+    assert data["installed_builds"]["reason"] == "PowerShell session is loading"
+
+
 @pytest.mark.parametrize("args", [
     {"stop": True},
     {"wait_seconds": 1},
     {"job_id": "unknown", "stop": True, "wait_seconds": 1},
     {"job_id": "unknown", "wait_seconds": -1},
-    {"job_id": "unknown", "wait_seconds": 61},
+    {"job_id": "unknown", "wait_seconds": 104},
 ])
 def test_job_rejects_invalid_wait_requests(server, args):
     is_error, data = call(server, "d365_job", args)
@@ -165,7 +292,7 @@ def test_job_wait_does_not_restart_or_stop_work(server):
         call(server, "d365_job", {"job_id": started["job_id"], "stop": True})
 
 
-@pytest.mark.parametrize("seconds", [-1, 61, float("nan"), float("inf")])
+@pytest.mark.parametrize("seconds", [-1, 104, float("nan"), float("inf")])
 def test_job_wait_owner_refuses_out_of_bounds_before_process_access(tmp_path, seconds):
     from boring_pondnt.d365 import Job, Jobs
     from boring_service_kit.outcomes import Refused
@@ -653,7 +780,7 @@ def test_behind_a_pond_no_call_outlasts_the_ponds_bound(fake_ps, tmp_path):
     try:
         assert s._d365_session.call_seconds == 28.0
         is_error, data = call(s, "d365_job", {"job_id": "unknown", "wait_seconds": 40})
-        assert is_error and "0-28" in data["message"]
+        assert is_error and data["code"] == "not_found"
         is_error, data = call(s, "d365_run", {"command": "Get-D365Model", "timeout": 60})
         assert is_error and "1-28" in data["message"] and "background=true" in data["message"]
         is_error, data = call(s, "d365_sql", {"sql": "SELECT 1", "timeout": 90})

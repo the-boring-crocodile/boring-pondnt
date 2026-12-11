@@ -45,6 +45,7 @@ class ProcessJobs(Generic[J]):
     def __init__(self) -> None:
         self._jobs: dict[str, J] = {}
         self._lock = threading.RLock()  # admission: spawn, publication and shutdown
+        self._changed = threading.Condition(self._lock)
         self._closed = False
 
     def _get(self, job_id: str) -> J:
@@ -81,7 +82,9 @@ class ProcessJobs(Generic[J]):
             job.exit_code = result.exit_code
             job.error, job.cleanup_error = (failed or result.error), result.cleanup_error
         self._settled(job)
-        job.done.set()
+        with self._changed:
+            job.done.set()
+            self._changed.notify_all()
 
     def _settled(self, job: J) -> None:
         """Hook after settlement, before waiters are released."""

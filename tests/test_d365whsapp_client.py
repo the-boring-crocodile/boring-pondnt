@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import socket
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -119,6 +120,114 @@ def test_lost_reply_recovers_by_login_never_by_resend():
     page, recovered = c.submit("WHSAPP01", None, "Inbound")
     assert recovered and page.message == {"kind": "info", "text": "Work Completed"}
     assert [r["_xml"] == "" for r in fake.requests] == [True, False, False, True, False]  # resend never happens
+
+
+def test_native_business_done_sends_staged_inputs():
+    page = parse_page(sample("poreceive-confirm.xml"))
+    button = page.root.find("./Controls/Control[@name='OK']")
+    assert button is not None
+    button.set("name", "DemoDone")
+    button.set("label", "Done")
+    fixture = ET.tostring(page.root, encoding="unicode")
+    fake = FakeAos("login.xml", (200, json.dumps(fixture)), "menu-main.xml")
+    c = client(fake)
+    c.login("WHSAPP01", "1")
+    c.submit("WHSAPP01", {"Qty": "7"}, None)
+    c.submit("WHSAPP01", None, "DemoDone")
+    assert parse_page(fake.requests[2]["_xml"]).control("Qty").data == "7"
+
+
+def test_native_cancel_and_logoff_do_not_send_staged_inputs():
+    for exit_step in (lambda c: c.submit("WHSAPP01", None, "Cancel"), lambda c: c.logoff("WHSAPP01")):
+        fake = FakeAos("login.xml", "poreceive-confirm.xml", "menu-main.xml", "login.xml")
+        c = client(fake)
+        c.login("WHSAPP01", "1")
+        c.submit("WHSAPP01", {"Qty": "7"}, None)
+        exit_step(c)
+        request = parse_page(fake.requests[2]["_xml"])
+        assert request.control("Qty").data != "7" and request.control("Cancel").data == "1"
+
+
+@pytest.mark.parametrize("reply", ["selected", "echo_only", "other_page", "duplicate"])
+def test_native_choice_readback_uses_the_returned_selection(reply):
+    before = parse_page(sample("poreceive-confirm.xml"))
+    source = before.root.find("./Controls/Control[@name='UOM']")
+    source.set("data", "pcs||box")
+    source.set("selected", "pcs")
+    original = ET.tostring(before.root, encoding="unicode")
+    after = parse_page(original)
+    returned = after.root.find("./Controls/Control[@name='UOM']")
+    returned.set("data", "box")
+    if reply == "selected":
+        returned.set("selected", "box")
+    if reply == "duplicate":
+        after.root.find("Controls").append(ET.fromstring(ET.tostring(returned)))
+    response = (200, json.dumps(ET.tostring(after.root, encoding="unicode")))
+    fake = FakeAos("login.xml", (200, json.dumps(original)),
+                   "menu-inbound.xml" if reply == "other_page" else response)
+    c = client(fake)
+    c.login("WHSAPP01", "1")
+    page, recovered = c.submit("WHSAPP01", {"UOM": "box"}, "OK")
+    assert not recovered
+    expected = {"selected": ("box", "matched"), "echo_only": ("pcs", "different")}
+    selected, state = expected.get(reply, (None, "unavailable"))
+    assert page.choice_readback == {"UOM": {"requested": "box", "selected": selected, "state": state}}
+
+
+def test_status_change_completion_does_not_read_the_next_scan_pages_default():
+    def reply(step, selected, message=""):
+        return 200, json.dumps(f"""<ParentNode><Auth userId="WHSAPP01" sessionId="fixture"/>
+            <Step Id="{step}"/>
+            <Controls PagePattern="Default" PageTitle="Status change">
+                <Control controlType="label" name="Quarantine" enabled="1"/>
+                <Control controlType="combobox" name="FromInventoryStatus" enabled="0"
+                         data="Available||Blocking" selected="Available"/>
+                <Control controlType="combobox" name="InventStatusId" enabled="1"
+                         data="Available||Blocking" selected="{selected}"/>
+                <Control controlType="button" name="OK" enabled="1"/>
+                {message}
+            </Controls></ParentNode>""")
+
+    completed = '<Control controlType="label" name="error" label="Work Completed" Status="3"/>'
+    fake = FakeAos("login.xml", reply("UOM", "Available"), reply("LocOrLP", "Available", completed))
+    c = client(fake)
+    c.login("WHSAPP01", "1")
+    page, recovered = c.submit("WHSAPP01", {"InventStatusId": "Blocking"}, "OK")
+    assert not recovered and page.message == {"kind": "info", "text": "Work Completed"}
+    assert page.choice_readback == {"InventStatusId": {"requested": "Blocking", "selected": None,
+                                                       "state": "unavailable"}}
+    sent = parse_page(fake.requests[2]["_xml"])
+    assert sent.control("FromInventoryStatus").data == "Available"
+    assert sent.control("InventStatusId").data == "Blocking"
+
+
+def test_native_staging_is_preserved_on_a_refusal_before_dispatch(monkeypatch):
+    fake = FakeAos("login.xml", "poreceive-confirm.xml")
+    c = client(fake)
+    c.login("WHSAPP01", "1")
+    c.submit("WHSAPP01", {"Qty": "7"}, None)
+
+    def refuse(*args):
+        raise WhsError("token_failed", "could not get a token", status="refused")
+
+    monkeypatch.setattr(c, "exchange", refuse)
+    with pytest.raises(WhsError, match="could not get a token"):
+        c.submit("WHSAPP01", None, "OK")
+    assert c.session("WHSAPP01").page.staged_values == {"Qty": "7"}
+    assert len(fake.requests) == 2
+
+
+def test_native_staged_inputs_are_consumed_even_if_the_reply_is_lost():
+    fake = FakeAos("login.xml", "poreceive-confirm.xml", socket.timeout("timed out"),
+                   "login.xml", "poreceive-confirm.xml", "menu-main.xml")
+    c = client(fake)
+    c.login("WHSAPP01", "1")
+    c.submit("WHSAPP01", {"Qty": "7"}, None)
+    recovered, resumed = c.submit("WHSAPP01", None, "OK")
+    assert resumed and recovered.staged_values == {}
+    assert parse_page(fake.requests[2]["_xml"]).control("Qty").data == "7"
+    c.submit("WHSAPP01", None, "OK")
+    assert parse_page(fake.requests[-1]["_xml"]).control("Qty").data != "7"
 
 
 def test_token_errors_recover_by_login():

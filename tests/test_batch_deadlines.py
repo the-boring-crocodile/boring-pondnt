@@ -42,7 +42,7 @@ def test_remaining_budget_reaches_each_waiting_owner(tmp_path, monkeypatch):
         budgets.append(("exec", args[-1]))
         now[0] += 0.6
         return {"exit_code": 0, "timed_out": False}
-    def wait(self, ids, seconds):
+    def wait(self, ids, seconds, mode):
         budgets.append(("wait", seconds))
         now[0] += seconds
         return {"settled": False, "wait_expired": True}
@@ -85,7 +85,7 @@ def test_non_string_method_is_a_preflight_refusal(tmp_path, method):
     ("job_start", {"command": "synthetic", "timeout_seconds": 86401}),
     ("job_wait", {"job_ids": []}),
     ("job_wait", {"job_ids": ["unknown"], "wait_seconds": -1}),
-    ("job_wait", {"job_ids": ["unknown"], "wait_seconds": 61}),
+    ("job_wait", {"job_ids": ["unknown"], "wait_seconds": 104}),
     ("job_output", {"job_id": "unknown", "stream": "other"}),
     ("job_output", {"job_id": "unknown", "tail_lines": 1, "start_line": 1}),
     ("job_output", {"job_id": "unknown", "line_count": 0}),

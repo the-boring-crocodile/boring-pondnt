@@ -30,7 +30,7 @@ from pydantic import Field
 from mcp.server.mcpserver import MCPServer
 
 from . import __version__
-from .collect import Run, Runs, StillRunning
+from .collect import Run, Runs, ScenarioReceipt, StillRunning
 from .scenario_values import substitute
 from .d365whsapp_backends import AppBackend, FormBackend, load_backend
 from .d365whsapp_client import WhsClient, WhsError
@@ -41,7 +41,7 @@ from boring_service_kit.access import permitted
 from boring_service_kit.calllog import CallLog
 from boring_service_kit.http import ServiceConfig, add_config_argument
 from boring_service_kit.outcomes import Failed, Outcome, Refused
-from boring_outcomes import is_code
+from boring_outcomes import OUR_CODES, is_code
 from boring_service_kit.pond import attach_heartbeat
 from boring_service_kit.tools import READ_ONLY, RUNS, as_mcp_tool, default_state_dir, refuse_unknown_arguments
 
@@ -57,6 +57,12 @@ BUDGET_MARGIN = 5.0  # covers the recovery login (well under a second when warm)
 
 # Each server its own name: support bundles collect several state folders flat.
 CALL_LOG = "calls-d365whsapp.jsonl"
+
+# Fixed WHS and Entra causes that a scenario can report in addition to shared causes.
+WHS_RECEIPT_CODES = OUR_CODES.keys() | {
+    "login_failed", "secret_unavailable", "session_taken", "step_running",
+    "token_failed", "unexpected", "unreachable",
+}
 
 
 def _outcome(error: WhsError) -> Outcome:
@@ -116,7 +122,7 @@ class ScenarioRuns:
                 if not self.active[key]:
                     del self.active[key]
 
-    def start(self, worker: str, run: Any) -> dict[str, Any]:
+    def start(self, worker: str, run: Any, receipt: ScenarioReceipt | None = None) -> dict[str, Any]:
         key = worker_key(worker)
         transcript: list[dict[str, Any]] = []
 
@@ -125,14 +131,23 @@ class ScenarioRuns:
                 raise Refused("busy", f"worker {key} has a step in progress; start the scenario after it")
 
         entry = self.runs.start(key, "whs_run_scenario", run, transcript, owner=transcript,
-                                refuse=lambda _: self._open(key), admit=admit)
+                                refuse=lambda _: self._open(key), admit=admit, receipt=receipt)
         return self._answer(key, entry, self.budget)
+
+    def receipt(self, worker: str, run_id: str | None) -> dict[str, Any]:
+        key = worker_key(worker)
+        result = self.runs.receipt(key, run_id)
+        if result is None:
+            raise Refused("not_found", "no retained scenario receipt for this worker")
+        return {"worker": key, **result}
 
     def wait(self, worker: str, seconds: float | None) -> dict[str, Any]:
         key = worker_key(worker)
-        entry = self.runs.get(key)
+        entry = self.runs.get_or_retained_receipt(key)
         if entry is None:
-            raise Refused("no_run", f"worker {key} has no scenario run to collect")
+            raise Refused("no_run", f"worker {key} has no scenario run to collect or retained receipt")
+        if isinstance(entry, dict):
+            return {"worker": key, **entry}
         limit = self.budget if seconds is None else (min(seconds, self.budget) if self.budget else seconds)
         return self._answer(key, entry, limit)
 
@@ -141,8 +156,9 @@ class ScenarioRuns:
             return self.runs.collect(key, entry, limit)  # a WhsError/Outcome raised by the run surfaces here
         except StillRunning:
             transcript = entry.owner
+            identity = entry.receipt.identity() if entry.receipt is not None else {}
             return {"status": "running", "worker": key, "steps_done": len(transcript),
-                    "last": transcript[-1] if transcript else None,
+                    "last": transcript[-1] if transcript else None, **identity,
                     "hint": "the scenario is still running in D365; call whs_wait for its result"}
 
 
@@ -227,12 +243,18 @@ def create_server(backend: AppBackend | FormBackend | WhsClient, state_dir: Path
     def whs_login(
         worker: Annotated[str, Field(description="Warehouse worker ID, not the Windows or Entra account.")],
         password: Annotated[str, Field(description="Warehouse worker password. Keep it out of notes and logs.")],
-        company: Annotated[str | None, Field(description="Legal entity. Omit to use the configured company.")] = None,
+        company: Annotated[str | None, Field(description="Legal entity. Defaults to configuration.")] = None,
+        expected_warehouse: Annotated[str | None, Field(description="Assert the active warehouse ID.")] = None,
     ) -> dict[str, Any]:
-        """Log in a test worker or resume its current page. Check whs_screen before retrying an unfinished form step."""
+        """Log in or resume a test worker. Use whs_screen to collect an unfinished form step."""
+        if expected_warehouse is not None:
+            expected_warehouse = expected_warehouse.strip()
+            if not expected_warehouse:
+                raise Refused("invalid_request", "expected_warehouse must be a nonempty warehouse ID")
         action = "login" + (f" company {company}" if company else "") + " (password not logged)"
         with runs.acting(worker):
-            shown, resumed = act(worker, action, lambda: backend.login(worker, password, company))
+            shown, resumed = act(worker, action, lambda: backend.login(worker, password, company,
+                                                                      expected_warehouse=expected_warehouse))
         return note({"worker": worker.upper(), "resumed": resumed, **shown.summary}, worker,
                     action + (" (resumed)" if resumed else ""), shown)
 
@@ -251,12 +273,12 @@ def create_server(backend: AppBackend | FormBackend | WhsClient, state_dir: Path
             description="Map of enabled field names from whs_screen to text values.",
         )] = None,
         press: Annotated[str | None, Field(
-            description="Enabled button name from whs_screen. Omit to set fields only.",
+            description="Enabled button. Omit to stage inputs in app mode or edit the form.",
         )] = None,
     ) -> dict[str, Any]:
         """Fill fields and press a button. Use whs_screen for a pending form step. If recovered, verify before retrying."""
-        action = _step_action(backend, worker, values, press)
         with runs.acting(worker):
+            action = _step_action(backend, worker, values, press)
             shown, recovered = act(worker, action, lambda: backend.submit(worker, values, press))
         result = {"worker": worker.upper(), **shown.summary}
         if recovered:
@@ -267,8 +289,10 @@ def create_server(backend: AppBackend | FormBackend | WhsClient, state_dir: Path
     def whs_logoff(
         worker: Annotated[str, Field(description="Test warehouse worker ID used with whs_login.")],
     ) -> dict[str, Any]:
-        """Leave the worker's pages and end its warehouse session. retry_later: the logoff names are still
-        being looked up (right after a D365 start); nothing was pressed, the session is kept; call again in a few seconds."""
+        """Leave the worker's pages and end its warehouse session.
+        retry_later: discovery is still running. The session is kept. Retry in a few seconds.
+        stuck_server_state: D365 returned the same work page with a message after Cancel. Switch workers
+        or review Work user sessions. Repeating logoff can return the same page."""
         with runs.acting(worker):
             shown = act(worker, "logoff", lambda: backend.logoff(worker))
         logged_off = shown is None or shown.view.page == "Login"
@@ -301,10 +325,12 @@ def create_server(backend: AppBackend | FormBackend | WhsClient, state_dir: Path
         if len(steps) > SCENARIO_STEPS_MAX:
             raise Refused("limit", f"at most {SCENARIO_STEPS_MAX} steps per call")
         backend.require_session(worker)  # refuse before any step when not logged in
-        return runs.start(worker, lambda transcript: _run(worker, steps, stop_on_mismatch, transcript))
+        receipt = ScenarioReceipt(additional_error_codes=WHS_RECEIPT_CODES)
+        return runs.start(worker, lambda transcript: _run(worker, steps, stop_on_mismatch, transcript, receipt),
+                          receipt)
 
     def _run(worker: str, steps: list[dict[str, Any]], stop_on_mismatch: bool,
-             transcript: list[dict[str, Any]]) -> dict[str, Any]:
+             transcript: list[dict[str, Any]], receipt: ScenarioReceipt) -> dict[str, Any]:
         shown = None
         ok = True
         unseen: set[str] = set()
@@ -313,6 +339,7 @@ def create_server(backend: AppBackend | FormBackend | WhsClient, state_dir: Path
             if step.get("note"):
                 line["note"] = step["note"]
             action = f"scenario step {index}: " + _step_action(backend, worker, step.get("values"), step.get("press"))
+            receipt.attempt(index, "submit")
             try:
                 shown, recovered = backend.submit(worker, step.get("values"), step.get("press"), in_run=True)
             except WhsError as error:
@@ -324,6 +351,7 @@ def create_server(backend: AppBackend | FormBackend | WhsClient, state_dir: Path
                 if problem:
                     line["log_error"] = problem
                 transcript.append(line)
+                receipt.record(index, "submit", line, "none" if error.status == "refused" else "unknown")
                 ok = False
                 break
             line.update(shown.line)
@@ -339,6 +367,7 @@ def create_server(backend: AppBackend | FormBackend | WhsClient, state_dir: Path
             if problem:
                 line["log_error"] = problem
             transcript.append(line)
+            receipt.record(index, "submit", line, "none" if "staged_fields" in line else "reported")
             if misses and stop_on_mismatch:
                 break
         result: dict[str, Any] = {"mode": mode, "worker": worker.upper(), "ok": ok, "steps": list(transcript)}
@@ -364,6 +393,11 @@ def create_server(backend: AppBackend | FormBackend | WhsClient, state_dir: Path
             raise Refused("not_found", f"worker {worker.upper()} has no step log yet")
         return {"worker": worker.upper(), "log": text, "file": str(steps_log.path(worker))}
 
+    @tool(READ_ONLY, "writer")
+    def whs_scenario_receipt(worker: str, run_id: str | None = None) -> dict[str, Any]:
+        """Read a worker's active or latest scenario receipt without collecting it."""
+        return runs.receipt(worker, run_id)
+
     @tool(RUNS, "writer")
     def whs_wait(
         worker: Annotated[str, Field(description="Test warehouse worker ID used with whs_login.")],
@@ -374,7 +408,7 @@ def create_server(backend: AppBackend | FormBackend | WhsClient, state_dir: Path
             ),
         )] = None,
     ) -> dict[str, Any]:
-        """Collect a pending whs_run_scenario result. If still running, wait again before acting on the worker."""
+        """Collect a pending scenario result or read its retained receipt."""
         return runs.wait(worker, seconds)
 
     refuse_unknown_arguments(mcp)

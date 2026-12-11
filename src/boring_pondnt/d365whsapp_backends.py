@@ -31,9 +31,10 @@ from .collect import StillRunning
 from .d365web_client import BROWSER, Config as WebConfig, D365WebError, WebClient
 from .d365whsapp_client import Config as AppConfig, WhsClient, WhsError, view_of
 from .d365whsapp_protocol import Page
-from .d365whsapp_steplog import describe_page, page_values, secret
-from .whs_steps import LOGOFF_STEPS_MAX, View, exit_button
-from .whs_logoff import LogoffItems, LookupError, LookupPending, LOOKUP_SECONDS, MAX_BYTES, configured_buttons, lookup_path, names_from_reply
+from .d365whsapp_steplog import describe_page, page_values
+from .whs_secrets import masked, secret
+from .whs_steps import LOGOFF_STEPS_MAX, View, blocked_cancel, error_recovery_button, exit_button
+from .whs_logoff import Items, LogoffItems, LookupError, LookupPending, LOOKUP_SECONDS, MAX_BYTES, configured_buttons, lookup_path, names_from_reply
 
 MODES = ("app", "form")
 FORM_PROFILE = "d365whsapp-form"  # never d365web's own profile: one Edge process per profile
@@ -45,6 +46,21 @@ class Shown:
     view: View
     line: dict[str, Any]  # the scenario transcript's part for this page
     lines: list[str]  # the step log's lines
+
+
+def _check_login_warehouse(page: dict[str, Any], expected: str) -> None:
+    """An assertion about the active warehouse reported after login."""
+    actual = page.get("warehouse")
+    if isinstance(actual, str) and actual.strip().casefold() == expected.casefold():
+        return
+    reason = "warehouse_mismatch" if actual else "warehouse_unverified"
+    message = (f"expected warehouse {expected!r}, D365 reported {actual!r}" if actual
+               else f"D365 did not provide a verified warehouse for {expected!r}")
+    failure = WhsError("conflict", message, status="failed", reason=reason,
+                       expected_warehouse=expected, actual_warehouse=actual, warehouse_verified=False,
+                       logged_in=page.get("page") != "Login")
+    failure.details["page"] = page
+    raise failure
 
 
 def _asks(*texts: Any) -> bool:
@@ -71,12 +87,31 @@ class AppBackend:
         line: dict[str, Any] = {"page": page.pattern, "at": page.step.get("id", "")}
         if page.message:
             line["message"] = page.message
-        return Shown(page.summary(), view_of(page), line, describe_page(page))
+        summary, view, lines = page.summary(), view_of(page), describe_page(page)
+        if page.staged_values:
+            staged = {name: masked(name, value, name in view.password_fields)
+                      for name, value in page.staged_values.items()}
+            summary["staged_values"] = staged
+            line["staged_fields"] = list(staged)
+            lines += ["     staged locally: " + ", ".join(staged)]
+        if page.choice_readback:
+            choices = {name: {**entry, "requested": masked(name, entry["requested"]),
+                              "selected": masked(name, entry["selected"])}
+                       for name, entry in page.choice_readback.items()}
+            summary["choice_readback"] = choices
+            line["choice_readback"] = choices
+            lines += [f"     choice readback: {name}={entry['state']}" for name, entry in choices.items()]
+        return Shown(summary, view, line, lines)
 
-    def login(self, worker: str, password: str, company: str | None) -> tuple[Shown, bool]:
+    def login(self, worker: str, password: str, company: str | None, *,
+              expected_warehouse: str | None = None) -> tuple[Shown, bool]:
         page, resumed = self.client.login(worker, password, company)
         self.client.logoff_items.prefetch(self.client.session(worker).company, worker, self.client._logoff_names)
-        return self.shown(page), resumed
+        shown = self.shown(page)
+        if expected_warehouse is not None:
+            _check_login_warehouse(shown.summary, expected_warehouse)
+            shown.summary["warehouse_verified"] = True
+        return shown, resumed
 
     def submit(self, worker: str, values: dict[str, Any] | None, press: str | None,
                in_run: bool = False) -> tuple[Shown, bool]:
@@ -385,18 +420,24 @@ class FormBackend:
     def _walk_out(self) -> dict[str, Any]:
         items = None
         last = None
-        for _ in range(LOGOFF_STEPS_MAX):
+        recovering = False
+        for attempt in range(LOGOFF_STEPS_MAX):
             page = self._page()
             if page["page"] == "Login":
                 return page
-            if items is None:
+            if attempt == 0:
+                recovering = page["page"] == "work" and bool(page.get("message"))
+            buttons = whsform.view_of(page).buttons
+            direct = error_recovery_button(buttons, page["page"] == "Menu") if recovering else None
+            if items is None and direct is None:
                 try:
                     items = self.logoff_items.get(self._company(), self._logoff_worker, self._start_logoff_names,
                                                  submit=lambda work: work(), pump=self._poll_lookups)
-                except LookupPending as pending:  # nothing pressed; the tab and session stay
-                    raise D365WebError("retry_later", str(pending), page=whsform.public(page), status=self.web._status()) from None
-            buttons = whsform.view_of(page).buttons
-            target = exit_button(buttons, items.names + tuple(self.logoff_items.buttons),
+                except LookupPending as pending:
+                    raise D365WebError("retry_later", pending.during_exit(last is not None),
+                                      page=whsform.public(page), status=self.web._status()) from None
+            evidence = items or Items(failure="discovery deferred while using the visible exit")
+            target = direct or exit_button(buttons, evidence.names + tuple(self.logoff_items.buttons),
                                  acknowledge=page["page"] == "work" and not page.get("fields")
                                  and not _asks(page.get("title"), (page.get("message") or {}).get("text")))
             if target is None:
@@ -405,13 +446,16 @@ class FormBackend:
             seen = (page.get("title"), tuple(page.get("buttons") or ()), tuple(sorted((page.get("fields") or {}).items())), target)
             if seen == last:
                 # the same button again on the same page: it does not lead out (it may do work each time)
+                reason = blocked_cancel(whsform.view_of(page), target)
+                if reason:
+                    raise D365WebError("stuck_server_state", reason, page=whsform.public(page), status=self.web._status())
                 raise D365WebError("stuck", f"{target!r} did not leave this page; not pressed again. " +
-                                   items.stuck(buttons, self.logoff_items.buttons), page=whsform.public(page), status=self.web._status())
+                                   evidence.stuck(buttons, self.logoff_items.buttons), page=whsform.public(page), status=self.web._status())
             last = seen
             self._press(target)
         page = self._page()
         raise D365WebError("stuck", f"still not at the login page after {LOGOFF_STEPS_MAX} presses; " +
-                           items.stuck(whsform.view_of(page).buttons, self.logoff_items.buttons),
+                           evidence.stuck(whsform.view_of(page).buttons, self.logoff_items.buttons),
                            page=whsform.public(page), status=self.web._status())
 
     def _close_tab(self, worker: str) -> None:
@@ -445,8 +489,8 @@ class FormBackend:
             raise D365WebError(
                 "set_incomplete", "form values were rejected or did not take; no button was pressed",
                 applied=whsform.public_applied(applied),
-                status=self.web._status(), **{k: result[k] for k in ("stopped_at", "new_messages") if k in result},
-                page=whsform.public(self._page()))
+                status=self.web._status(), page=whsform.public(self._page()),
+                **{k: result[k] for k in ("stopped_at", "stop_reason", "new_messages") if k in result})
 
     def _op_login(self, worker: str, password: str, company: str | None) -> dict[str, Any]:
         key = worker.strip().upper()
@@ -486,10 +530,10 @@ class FormBackend:
             try:
                 self._walk_out()
             except D365WebError as error:
-                if error.code == "retry_later":  # the tab still shows an earlier session; nothing was pressed
-                    raise D365WebError("retry_later", "the worker's tab still shows an earlier session and the "
-                                       "logoff menu items are still being looked up; nothing was pressed: call "
-                                       "whs_login again in a few seconds", status=self.web._status(), **error.details) from None
+                if error.code == "retry_later":
+                    raise D365WebError("retry_later", "the worker's earlier session is still open and the "
+                                       "logoff menu items are still being looked up. Call whs_login again in a few seconds",
+                                       status=self.web._status(), **error.details) from None
                 raise
             self._set([("UserId", worker), ("Password", password)])
             self._login_pressed = True
@@ -506,6 +550,28 @@ class FormBackend:
                                or "login refused (not retried: repeated failures disable the worker)",
                                page=whsform.public(page), status='failed')
         return page
+
+    def _inspect_login_warehouse(self, worker: str, menu: dict[str, Any]) -> dict[str, Any]:
+        """Read the current selection and cancel the standard warehouse picker."""
+        if (menu.get("page") != "Menu" or menu.get("title", "").strip().casefold() != "main menu"
+                or (menu.get("buttons") or []).count("Change Warehouse") != 1):
+            return menu
+        with self._tab(worker):
+            self._press("Change Warehouse")
+            picker = self._page()
+            if (picker.get("page") != "work" or picker.get("title", "").strip().casefold() != "change warehouse"
+                    or (picker.get("buttons") or []).count("CancelExitProcess") != 1):
+                return picker
+            warehouse = (picker.get("fields") or {}).get("InventLocation")
+            self._press("CancelExitProcess")
+            restored = self._page()
+        if (not picker.get("message") and not restored.get("message")
+                and all(restored.get(k) == menu.get(k) for k in ("page", "title", "buttons"))
+                and isinstance(warehouse, str) and warehouse.strip()):
+            restored["warehouse"] = warehouse.strip()
+        if menu.get("resumed"):
+            restored["resumed"] = True
+        return restored
 
     def _op_logoff(self, worker: str) -> dict[str, Any]:
         with self._tab(worker):
@@ -528,12 +594,22 @@ class FormBackend:
 
     # --- the backend ----------------------------------------------------------------------------------
 
-    def login(self, worker: str, password: str, company: str | None) -> tuple[Shown, bool]:
+    def login(self, worker: str, password: str, company: str | None, *,
+              expected_warehouse: str | None = None) -> tuple[Shown, bool]:
         key, name = worker.strip().upper(), worker.strip()
         if not name:
             raise WhsError("invalid_request", "worker is empty", status='refused')
+
+        def login_page() -> dict[str, Any]:
+            page = self._op_login(name, password, company)
+            if expected_warehouse is not None:
+                page = self._inspect_login_warehouse(worker, page)
+                _check_login_warehouse(whsform.public(page), expected_warehouse)
+                page["warehouse_verified"] = True
+            return page
+
         try:
-            page = self._call(worker, "whs_login", lambda: self._op_login(name, password, company))
+            page = self._call(worker, "whs_login", login_page)
         except WhsError as error:
             if error.status == "failed":
                 self.pages.pop(key, None)

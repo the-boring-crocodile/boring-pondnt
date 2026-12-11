@@ -28,6 +28,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from boring_registry import FOREGROUND_REQUEST_SECONDS
+from boring_service_kit.pond import remaining_call_seconds
 from boring_service_kit.outcomes import Failed, Refused
 from boring_service_kit.process import Tree
 
@@ -36,13 +38,15 @@ from .job_lifecycle import ProcessJobs
 
 LOAD_SECONDS = 120
 CALL_SECONDS_DEFAULT = 60
+SESSION_ADMISSION_SECONDS = 1.0  # one second, the minimum public d365_run timeout
 NOISE_LINES = 20
 NOISE_LINE_CHARS = 4096
 SESSION_LINE_BYTES = 1024 * 1024
 SESSION_QUEUE_LINES = 16
 HOST_OUTPUT_CHARS = 4 * 1024 * 1024
 TAIL_LINES_DEFAULT, TAIL_LINES_MAX = 40, 400
-WAIT_SECONDS_MAX = 60
+WAIT_SECONDS_MAX = FOREGROUND_REQUEST_SECONDS
+_JOB_ID_LENGTH = 12
 NAME = re.compile(r"[A-Za-z0-9_.\-]{1,128}")
 
 LOOP = r"""
@@ -52,7 +56,11 @@ $ProgressPreference = 'SilentlyContinue'
 try {
     Import-Module d365fo.tools -ErrorAction Stop
     Enable-D365Exception
-    $ready = @{ ok = $true; version = (Get-Module d365fo.tools).Version.ToString() }
+    $module = Get-Module d365fo.tools
+    $ready = @{ ok = $true; version = $module.Version.ToString()
+                metadata_dir = (& $module {
+                    Get-Variable -Name MetaDataDir -Scope Script -ValueOnly -ErrorAction Ignore
+                }) }
 } catch {
     $ready = @{ ok = $false; error = $_.Exception.Message }
 }
@@ -212,6 +220,7 @@ class Session:
                             return
                         if ready["ok"]:
                             self.state = {"state": "ready", "d365fo_tools": ready.get("version"),
+                                          "metadata_dir": ready.get("metadata_dir"),
                                           "load_seconds": round(time.monotonic() - started, 1)}
                         else:
                             self._stop_process()
@@ -323,18 +332,31 @@ class Session:
         Not sent within it: Refused `busy`, the command never ran.
         Sent, then no answer within it: Failed `timeout`, its effect unknown.
         """
-        timeout = timeout or self.call_seconds
+        command_timeout = timeout or self.call_seconds
+        timeout = remaining_call_seconds(command_timeout)
+        # Reserve a useful reply window even when the lock consumes a local timeout.
+        # Leave 50 ms for uncontended admission at the one-second public minimum.
+        minimum_reply = min(SESSION_ADMISSION_SECONDS, 0.95 * command_timeout)
         deadline = time.monotonic() + timeout
         if not self._lock.acquire(timeout=timeout):
             raise Refused("busy", f"the PowerShell session stayed busy for {timeout:g} s; "
                           "the command was not sent")
         try:
-            return self._call_locked(script, timeout, deadline, with_host)
+            return self._call_locked(script, timeout, deadline, with_host, minimum_reply=minimum_reply)
         finally:
             self._lock.release()
 
-    def _call_locked(self, script: str, timeout: float, deadline: float, with_host: bool) -> Any:
+    @staticmethod
+    def _check_admission(timeout: float, deadline: float, minimum_reply: float) -> None:
+        left = deadline - time.monotonic()
+        if left < minimum_reply:
+            raise Refused("busy", f"not enough of the {timeout:g} s budget remains for PowerShell; "
+                          "the command was not sent")
+
+    def _call_locked(self, script: str, timeout: float, deadline: float, with_host: bool,
+                     *, minimum_reply: float) -> Any:
         """The call, holding the session lock."""
+        self._check_admission(timeout, deadline, minimum_reply)
         self.ensure_ready()
         process = self._process
         if process is None or process.poll() is not None:
@@ -345,9 +367,7 @@ class Session:
             with self._lifecycle:
                 if self._closed:
                     raise Failed("unavailable", "the PowerShell session is closed")
-                if time.monotonic() >= deadline:  # last point at which nothing has run
-                    raise Refused("busy", f"the PowerShell session stayed busy for {timeout:g} s; "
-                                  "the command was not sent")
+                self._check_admission(timeout, deadline, minimum_reply)
                 assert process.stdin is not None
                 process.stdin.write(base64.b64encode(script.encode("utf-8")) + b"\n")
                 process.stdin.flush()
@@ -412,6 +432,7 @@ class Job:
     cleanup_error: str | None = None
     done: threading.Event = field(default_factory=threading.Event)
     stop_requested: threading.Event = field(default_factory=threading.Event)
+    module: str | None = None
 
 
 class Jobs(ProcessJobs[Job]):
@@ -425,6 +446,14 @@ class Jobs(ProcessJobs[Job]):
         self.folder = state_dir / "d365-jobs"
         self._sweep()
 
+    def diagnostics_folder(self, job_id: str, module: str) -> Path:
+        return self.folder / "managed" / job_id / "diagnostics" / module
+
+    def managed_diagnostics(self, module: str, pattern: str) -> list[Path]:
+        """Find diagnostic files retained under managed jobs for this module."""
+        managed = self.diagnostics_folder("?" * _JOB_ID_LENGTH, module)
+        return list(self.folder.glob(str(managed.relative_to(self.folder) / "**" / pattern)))
+
     def _sweep(self) -> None:
         # The core job owner's seven-day policy, only for managed records
         # with confirmed terminal settlement. Nothing else in the folder is touched.
@@ -435,14 +464,15 @@ class Jobs(ProcessJobs[Job]):
             raise Failed("unavailable", "D365 managed log directory must be ordinary")
         cutoff = time.time() - JOB_RETENTION_SECONDS
         for directory in managed.iterdir():
-            if (not re.fullmatch(r"[0-9a-f]{12}", directory.name) or directory.is_symlink()
+            if (not re.fullmatch(rf"[0-9a-f]{{{_JOB_ID_LENGTH}}}", directory.name) or directory.is_symlink()
                     or (directory.lstat().st_file_attributes & 1024 if os.name == "nt" else False)):
                 continue
             marker = directory / "ended"
             if marker.is_file() and not marker.is_symlink() and marker.stat().st_mtime < cutoff:
                 shutil.rmtree(directory)
 
-    def start(self, kind: str, script: str, prepare: Callable[[], None] | None = None) -> dict[str, Any]:
+    def start(self, kind: str, script: str, prepare: Callable[[], None] | None = None, *,
+              module: str | None = None) -> dict[str, Any]:
         # Shutdown and spawn/publication use the same admission lock.
         with self._lock:
             if self._closed:
@@ -460,15 +490,23 @@ class Jobs(ProcessJobs[Job]):
             managed.mkdir(parents=True, mode=0o700, exist_ok=True)
             if managed.is_symlink() or (managed.lstat().st_file_attributes & 1024 if os.name == "nt" else False):
                 raise Failed("unavailable", "D365 managed log directory must be ordinary")
-            job_id = uuid.uuid4().hex[:12]
+            job_id = uuid.uuid4().hex[:_JOB_ID_LENGTH]
             directory = managed / job_id
             directory.mkdir(mode=0o700)
             log = directory / f"{kind}.log"
+            job = Job(job_id, kind, str(log), time.time(), module=module)
+            if module is not None:
+                diagnostic_dir = self.diagnostics_folder(job_id, module)
+                try:
+                    diagnostic_dir.mkdir(parents=True)
+                except OSError:
+                    shutil.rmtree(directory, ignore_errors=True)
+                    raise Failed("unavailable", "cannot create the job's diagnostic directory") from None
+                script += f" -LogPath {ps_quote(str(diagnostic_dir))}"
             wrapped = ("$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; "
                        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
                        "& { Import-Module d365fo.tools; Enable-D365Exception; " + script + " } *>&1 | "
                        'ForEach-Object { "$_" }')
-            job = Job(job_id, kind, str(log), time.time())
             try:
                 with os.fdopen(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as handle:
                     job.tree = Tree(powershell_argv(self.executable, command=wrapped),
@@ -477,6 +515,12 @@ class Jobs(ProcessJobs[Job]):
                 raise Failed("unavailable", f"{type(error).__name__}: cannot start PowerShell") from None
             self._publish(job)
         return self.status(job_id)
+
+    def diagnostic_job(self, job_id: str) -> Job:
+        job = self._get(job_id)
+        if job.module is None:
+            raise Refused("not_found", "no build or best-practice diagnostics for this job", job_id=job_id)
+        return job
 
     def _settled(self, job: Job) -> None:
         if job.cleanup_error is None:

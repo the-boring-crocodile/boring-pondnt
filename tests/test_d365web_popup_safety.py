@@ -15,7 +15,7 @@ def no_wait(monkeypatch):
     monkeypatch.setattr(web.time, "sleep", lambda _: None)
 
 
-def combo(mode, options=("One", "Two"), disappears=False):
+def combo(mode, options=("One", "Two"), disappears=False, close_works=True):
     state = SimpleNamespace(open=False, clicks=[], keys=[], checks=0, selected=None)
     client = object.__new__(WebClient)
     def click(x, y):
@@ -32,7 +32,8 @@ def combo(mode, options=("One", "Two"), disappears=False):
             state.open = not state.open if mode != "never" else False
         elif value == "Escape":
             assert state.open, "Escape would reach the underlying form"
-            state.open = False
+            if close_works:
+                state.open = False
     page = SimpleNamespace(click=click, key=key)
     def js(op, *args):
         if op == "listOpen":
@@ -59,6 +60,20 @@ def test_combo_uses_click_opened_list_or_opens_it_once_with_alt_down(mode, keys)
     client, page, state = combo(mode)
     client._pick_combo(page, {"x": 1, "y": 2}, "Choice", "Two", [])
     assert state.keys == keys and state.selected == (3, 4)
+
+
+@pytest.mark.parametrize("close_works", [True, False])
+def test_requesting_the_current_exact_option_closes_the_list_without_reselecting(close_works):
+    client, page, state = combo("click", close_works=close_works)
+    found = {"x": 1, "y": 2, "value": "Two"}
+    if close_works:
+        client._pick_combo(page, found, "Choice", "Two", [])
+        assert state.open is False
+    else:
+        with pytest.raises(D365WebError) as caught:
+            client._pick_combo(page, found, "Choice", "Two", [])
+        assert caught.value.code == "conflict"
+    assert state.keys == ["Escape"] and state.selected is None
 
 
 def test_combo_with_no_list_sends_no_escape():
@@ -135,6 +150,7 @@ def test_lookup_failure_checks_the_popup_before_each_escape(disappears, keys):
     client._open_lookup = reopen
     def js(op, *args):
         if op == "messages": return []
+        if op == "lookupOwner": return True
         if op == "scope": return {"scope": "lookup"}
         if op == "listOpen":
             assert args == ("lookup",)
@@ -165,7 +181,7 @@ def test_quick_filter_failure_never_escapes_a_form(open_list, keys):
     client._ensure = lambda: page
     def js(op, *args):
         if op == "messages": return []
-        if op == "quickfilter": return {"x": 1, "y": 2}
+        if op == "quickfilter": return True if args == ("focused",) else {"x": 1, "y": 2}
         if op == "listOpen":
             assert args == ("filter",)
             return open_list
@@ -198,10 +214,13 @@ def test_long_combo_list_scrolls_the_matching_option_before_finding_its_click_po
         };
         const before = lib('listOpen', ['combo']);
         const point = lib('comboOption', ['Choice 199']);
+        options[198].innerText = 'Choice 199';
+        const duplicate = lib('comboOption', ['Choice 199']).error;
         open = false;
-        console.log(JSON.stringify({before, point, scrolled, after:lib('listOpen', ['combo'])}));
+        console.log(JSON.stringify({before, point, scrolled, duplicate, after:lib('listOpen', ['combo'])}));
     """ % web.LIB
     result = subprocess.run([shutil.which("node")], input=script, capture_output=True, text=True,
                             timeout=5, check=True)
     answer = json.loads(result.stdout)
-    assert answer == {"before": True, "point": {"x": 70, "y": 60}, "scrolled": 199, "after": False}
+    assert answer == {"before": True, "point": {"x": 70, "y": 60}, "scrolled": 199,
+                      "duplicate": "ambiguous", "after": False}

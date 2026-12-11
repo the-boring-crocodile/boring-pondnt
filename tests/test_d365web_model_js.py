@@ -127,10 +127,44 @@ def test_a_checked_checkbox_reads_as_checked_whatever_the_value_form(value):
 
 def test_a_combo_takes_the_option_by_label_and_refuses_an_unknown_one():
     combo = "{_typeName: 'ComboBox', Items: obs([{Label: 'Pick', Value: 1}, {Label: 'Put', Value: 2}]), SetSelectedItem: cmd('SetSelectedItem')}"
-    out = at(combo, "set", "'put'")
-    assert out["sent"] == [["SetSelectedItem", 2]]
+    for want in ("'put'", "'2'"):
+        out = at(combo, "set", want)
+        assert out["sent"] == [["SetSelectedItem", 2]]
+        assert out["r"]["option_value"] == "2"
     out = at(combo, "set", "'Move'")
     assert out["r"] == {"error": "no_option", "type": "ComboBox", "options": ["Pick", "Put"]} and out["sent"] == []
+
+
+def test_a_combobox_editor_cannot_fall_through_to_a_text_model_write():
+    result = at("{_typeName: 'Input', SetValue: cmd('SetValue')}", "set", "'?', null, true")
+    assert "fallback" in result["r"] and result["sent"] == []
+
+
+def test_a_combo_already_holding_the_resolved_value_sends_nothing():
+    combo = "{_typeName: 'ComboBox', Value: obs(2), Items: obs([{Label: 'Put', Value: 2}]), SetSelectedItem: cmd('SetSelectedItem')}"
+    out = at(combo, "set", "'put'")
+    assert out["r"]["option_value"] == "2" and out["r"]["unchanged"] is True
+    assert out["sent"] == []
+
+
+def test_a_dynamic_combo_checks_the_selection_id_when_value_is_a_label():
+    combo = ("{_typeName: 'ComboBox', Value: obs('Blocking'), SelectedItem: obs('1'), "
+             "Items: obs([{Label: 'Available', Value: '0'}, {Label: 'Blocking', Value: '1'}]), "
+             "SetSelectedItem: cmd('SetSelectedItem')}")
+    read = at(combo, "rawValue", "null")
+    assert read["r"] == {"value": "1"}
+    same = at(combo, "set", "'Blocking'")
+    assert same["r"]["unchanged"] is True and same["sent"] == []
+    different = at(combo, "set", "'Available'")
+    assert different["r"]["option_value"] == "0" and different["sent"] == [["SetSelectedItem", "0"]]
+
+
+@pytest.mark.parametrize("label", ["Put", "2"])
+def test_ambiguous_combo_input_sends_nothing(label):
+    combo = ("{_typeName: 'ComboBox', Items: obs([{Label: '%s', Value: 1}, {Label: 'Put', Value: 2}]), "
+             "SetSelectedItem: cmd('SetSelectedItem')}" % label)
+    out = at(combo, "set", repr(label))
+    assert out["r"]["error"] == "ambiguous_option" and out["sent"] == []
 
 
 def test_a_tab_is_expanded_and_a_button_clicked():
@@ -185,6 +219,31 @@ def test_the_page_library_ships_as_its_own_file_and_parses():
                           capture_output=True, text=True, timeout=30)
     assert done.returncode == 0 and done.stdout.strip() == "function", done.stderr
 
+
+
+def test_idle_check_distinguishes_d365_signin_and_external_pages():
+    from boring_pondnt.d365web_client import LIB
+
+    script = """
+        const lib = %s;
+        const site = 'https://onebox.example';
+        const document = { readyState: 'complete', querySelectorAll: () => [] };
+        globalThis.document = document;
+        function status(href, busy) {
+            globalThis.location = new URL(href);
+            globalThis.$dyn = busy === undefined ? undefined : { clientBusy: () => busy };
+            return lib('status', [site]);
+        }
+        console.log(JSON.stringify([
+            status(site + '/?cmp=USMF', false),
+            status(site + '/?cmp=USMF', true),
+            status('https://outside.example/help'),
+            status('https://login.microsoftonline.com/'),
+            status('about:blank')
+        ]));
+    """ % LIB
+    done = subprocess.run([NODE], input=script, capture_output=True, text=True, timeout=5, check=True)
+    assert json.loads(done.stdout) == ["idle", "busy", "outside", "signin", "idle"]
 
 
 def test_a_reference_group_field_is_left_to_the_input_path():

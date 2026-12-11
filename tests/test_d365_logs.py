@@ -348,15 +348,19 @@ def test_events_distinguishes_absence_from_no_matches(tmp_path, monkeypatch, rep
         assert "logs are absent" in result["reason"]
 
 
-def iis_fixture(tmp_path, monkeypatch):
-    from boring_pondnt import d365_box_logs
-
+def freeze_log_clock(monkeypatch):
     class Clock(datetime):
         @classmethod
         def now(cls, tz=None):
             return NOW if tz else STAMP
 
     monkeypatch.setattr(d365_logs, "datetime", Clock)
+
+
+def iis_fixture(tmp_path, monkeypatch):
+    from boring_pondnt import d365_box_logs
+
+    freeze_log_clock(monkeypatch)
     monkeypatch.setenv("IIS_FIXTURE", str(tmp_path / "logs"))
     config = tmp_path / "applicationHost.config"
     config.write_text(
@@ -536,6 +540,7 @@ class TableSql(Sql):
 
 @pytest.mark.parametrize("source", ["batch", "process"])
 def test_sql_paging_keeps_rows_tied_at_the_cut_second(tmp_path, monkeypatch, source):
+    freeze_log_clock(monkeypatch)
     monkeypatch.setattr(d365_logs, "SCAN_ROWS", 3)
     tied = STAMP - timedelta(minutes=5)
     stamps = [STAMP - timedelta(minutes=1)] + [tied] * 5 + [STAMP - timedelta(minutes=10)]

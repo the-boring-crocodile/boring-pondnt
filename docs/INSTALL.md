@@ -32,7 +32,8 @@ zip and inside it.
 ## Before you start
 
 - **Local administrator.** Setup registers person/logon tasks and may
-  change Defender. Run it in PowerShell opened with *Run as administrator*.
+  change Defender. Run setup in a PowerShell console window (Windows PowerShell
+  5.1 or 7, *Run as administrator*), not PowerShell ISE.
   Copilot's commands then run elevated, as you.
 - **Visual Studio 2022 17.14 or later** with GitHub Copilot. MCP tools work
   only in Copilot's **Agent** mode.
@@ -125,11 +126,11 @@ Releases are on
 candidates are marked as pre-releases. Each has the zip and a `.sha256` file.
 Run the download and unpack block in an elevated PowerShell window for your
 own account; writing under Program Files needs that elevation. `curl.exe`
-comes with Windows. This block downloads pondNT 0.3.0. Read the
-[0.3.0 release page](https://github.com/the-boring-crocodile/boring-pondnt/releases/tag/v0.3.0).
+comes with Windows. This block downloads pondNT 0.3.1. Read the
+[0.3.1 release page](https://github.com/the-boring-crocodile/boring-pondnt/releases/tag/v0.3.1).
 After unpacking, read **Upgrading** in `CHANGELOG.md` beside `setup.ps1` in the ZIP.
 
-    $v = '0.3.0'; $tag = 'v0.3.0'
+    $v = '0.3.1'; $tag = 'v0.3.1'
     $f = "boring-pondnt-$v-win-x64.zip"
     $u = "https://github.com/the-boring-crocodile/boring-pondnt/releases/download/$tag"
     cd "$env:USERPROFILE\Downloads"
@@ -445,7 +446,7 @@ into its own folder (`C:\Program Files\pondNT\boring-pondnt-NEW-win-x64`, or
 `C:\Program Files\pondNT\pondnt-X.Y.Z-rcN` for a candidate). Leave the old
 folder in place for rollback. Read **Upgrading** in the ZIP's `CHANGELOG.md`
 beside `setup.ps1` and the
-[0.3.0 release page](https://github.com/the-boring-crocodile/boring-pondnt/releases/tag/v0.3.0).
+[0.3.1 release page](https://github.com/the-boring-crocodile/boring-pondnt/releases/tag/v0.3.1).
 Keep the matching recovery copy for data and configuration restored by step 5.
 
 **2. Make and verify the recovery copy.** Use an elevated PowerShell as
