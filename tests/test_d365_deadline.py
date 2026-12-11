@@ -45,6 +45,51 @@ def hold_lock(session: d365.Session, seconds: float) -> threading.Thread:
     return thread
 
 
+@pytest.mark.parametrize("wait", [0.0, 0.4])
+def test_short_carried_budget_never_writes_or_restarts(monkeypatch, wait):
+    session = stub_session(call_seconds=60)
+    original = session._process
+    monkeypatch.setattr(d365, "remaining_call_seconds", lambda maximum: 0.4 if not wait else 1.2)
+    other = hold_lock(session, wait) if wait else None
+    try:
+        with pytest.raises(Refused, match="the command was not sent") as error:
+            session.call("Get-D365Model")
+        assert error.value.code == "busy"
+    finally:
+        if other is not None:
+            other.join()
+    assert session._process is original
+    assert not original.stdin.getvalue()
+    assert not session.restarts
+    monkeypatch.setattr(d365, "remaining_call_seconds", lambda maximum: maximum)
+    assert session.call("Get-D365Model") == "ran"
+
+
+def test_local_timeout_spent_in_queue_refuses_before_writing(monkeypatch):
+    session = stub_session(call_seconds=60)
+    now = 100.0
+
+    class QueuedLock:
+        def acquire(self, timeout):
+            nonlocal now
+            now += 0.92
+            return True
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(d365, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(d365, "remaining_call_seconds", lambda maximum: min(maximum, 3))
+    assert session.call("Get-D365Model", timeout=1) == "ran"
+    session._process.stdin.seek(0)
+    session._process.stdin.truncate()
+    session._lock = QueuedLock()
+    with pytest.raises(Refused, match="the command was not sent"):
+        session.call("Get-D365Model", timeout=1)
+    assert session._process.stdin.getvalue() == b""
+    assert not session.restarts
+
+
 def test_a_call_queued_beyond_its_budget_is_refused_and_never_sent():
     session = stub_session(call_seconds=0.1)
     other = hold_lock(session, 5)

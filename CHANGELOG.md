@@ -3,6 +3,51 @@
 Notable changes per release, newest first ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 [SemVer](https://semver.org/); tags `vX.Y.Z`, candidates `vX.Y.Z-rc.N`).
 
+## 0.3.1
+
+### Upgrading
+
+Unpack the release beside the previous installation and follow
+[Update, and back](docs/INSTALL.md#10-update-and-back). An existing setup
+keeps its selected services. The optional Tender is new in the pondNT bundle
+and accepts private per-backend credentials for loopback HTTP. See the
+[remote lab guide](docs/DEVBOX_TUNNEL.md#choosing-a-connection-for-a-remote-lab).
+
+`web_state` defaults to the stable shape. Scripts that parse the older
+arrays should request `format="legacy"`, including calls with `full=true`.
+Numeric comparisons use the D365 control's numeric role. For text and
+unknown roles, formatting such as `125` versus `125.00` can differ.
+
+### D365 Web
+
+- A blocking D365 error now ends the attempted press promptly, even if the
+  page stays busy. The receipt includes visible details and the box stays
+  open. A confirmation above a lookup becomes the current dialog.
+- Address a field, grid cell or vertical tab by name. Scenario steps verify
+  the intended row, offered choice and saved record across redraws. A
+  failed check preserves pending changes and identifies the step to inspect.
+- Show Actions can label an actor, show scenario progress and tint the
+  control being used. Captures omit the overlay by default. Inline PNGs
+  support screenshots that callers can save themselves. `web_label` sets the
+  visible label, and `web_scenario_receipt` reads scenario evidence.
+- `web_focus` targets a named control. `web_tree(checked=…)` changes a
+  checkbox. A foreground press can set Batch processing to No.
+  `web_open(class_name=…)` runs the specified X++ class through
+  SysClassRunner as the signed-in user.
+
+### Warehouse and developer tools
+
+- WHS scenarios retain vendor codes and staged fields, verify dropdown
+  choices and mask sensitive field values in receipts. A blocked logoff
+  reports the server state. A waiter collects the run it selected.
+  `whs_submit` can stage fields locally without a button press.
+  `whs_login(expected_warehouse=…)` checks the active warehouse.
+  `whs_scenario_receipt` reads the last scenario evidence.
+- Read build and best-practice diagnostics by D365 job ID. Core can wait for
+  any or all jobs within the foreground request budget and reports the
+  `finished` jobs. Setup reports when
+  its interactive prompts need a regular PowerShell console.
+
 ## 0.3.0 — 2026-11-19
 
 ### Upgrading

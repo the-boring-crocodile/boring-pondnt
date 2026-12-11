@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .scenario_values import check_scalar_map
+from .whs_secrets import secret
 
 STEP_KEYS = {"values", "press", "expect", "note"}
 EXPECT_KEYS = {"page", "step", "title", "message_kind", "message", "fields", "labels"}
@@ -36,6 +37,7 @@ class View:
     labels: dict[str, str] = field(default_factory=dict)  # name -> label text
     buttons: list[tuple[str, str]] = field(default_factory=list)  # enabled buttons: (name, label)
     step_names: list[str] = field(default_factory=list)  # control names, to find a step when step is None
+    password_fields: set[str] = field(default_factory=set)
 
 
 def _text(value: Any, name: str) -> None:
@@ -118,16 +120,51 @@ def check(view: View, expect: dict[str, Any]) -> tuple[list[str], list[str]]:
     if "message" in expect and str(expect["message"]).lower() not in view.message_text.lower():
         misses.append(f"message: expected to contain {expect['message']!r}, got {view.message_text!r}")
     for name, value in (expect.get("fields") or {}).items():
-        differ(f"field {name}", value, view.fields.get(name))
+        actual = view.fields.get(name)
+        if secret(name, name in view.password_fields):
+            if value != actual:
+                misses.append(f"field {name}: value differs (redacted)")
+        else:
+            differ(f"field {name}", value, actual)
     for name, value in (expect.get("labels") or {}).items():
         actual = view.labels.get(name)  # label controls carry their text in the label (S12 reason, S3 question)
         if actual is None or str(value).lower() not in actual.lower():
-            misses.append(f"label {name}: expected to contain {value!r}, got {actual!r}")
+            if secret(name, name in view.password_fields):
+                misses.append(f"label {name}: text differs (redacted)")
+            else:
+                misses.append(f"label {name}: expected to contain {value!r}, got {actual!r}")
     return misses, unseen
 
 
 LOGOFF_STEPS_MAX = 12  # presses on the way out to the login page, in both modes
 ACKNOWLEDGE = frozenset({"ok", "close"})  # an information page's only button, by name or label
+
+
+def blocked_cancel(view: View, pressed: str) -> str | None:
+    """A Cancel returned the same work page with a D365 message. Called only after comparing pages."""
+    if view.page in ("Menu", "Login") or not view.message_text or view.message_kind not in ("error", None):
+        return None
+    if not any(name == pressed and (name.casefold().startswith("cancel") or label.casefold() == "cancel")
+               for name, label in view.buttons):
+        return None
+    return (f"D365 returned the same work page after {pressed!r}: {view.message_text} "
+            "Stop retrying this worker. Use another worker or have an operator review the work user session.")
+
+
+def error_recovery_button(buttons: list[tuple[str, str]], menu: bool) -> str | None:
+    """The standard Process Guide Cancel and menu exits observed after a WHS error."""
+    for wanted in (("log off", "back") if menu else ("cancelexitprocess",)):
+        matches = [name for name, _ in buttons if name.strip().casefold() == wanted]
+        if matches:
+            return matches[0] if len(matches) == 1 else None
+    return None
+
+
+def discards_staged_input(name: str, label: str, logoff_buttons: list[str]) -> bool:
+    """Identify a direct Back, Cancel or Log off action during ordinary submission."""
+    exit_names = {"back", "cancel", "cancelexitprocess", "cancelresetprocess", "log off"}
+    exit_names.update(button.strip().casefold() for button in logoff_buttons)
+    return not exit_names.isdisjoint((name.strip().casefold(), label.strip().casefold()))
 
 
 def exit_button(buttons: list[tuple[str, str]], logoff_names: tuple[str, ...] = (),

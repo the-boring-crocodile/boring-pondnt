@@ -222,18 +222,18 @@ def test_an_unreachable_control_plane_is_a_failure_not_a_bad_token(tmp_path):
 def test_the_call_budget_caps_and_says_so(tmp_path):
     async def scenario() -> None:
         async with Service(tmp_path) as service:
-            is_error, refusal = await service.result("exec", {"command": "echo hi", "timeout_seconds": 30})
+            is_error, refusal = await service.result("exec", {"command": "echo hi", "timeout_seconds": 104})
             assert is_error and refusal["code"] == "invalid_request" and "job_start" in refusal["message"]
-            assert service.call_limit == 28.0  # the Pond's 30 s less the answer's margin
-            is_error, refusal = await service.result("job_wait", {"job_ids": [], "wait_seconds": 40})
-            assert is_error and "28" in refusal["message"]
+            assert service.call_limit == 96.0
+            is_error, refusal = await service.result("job_wait", {"job_ids": ["unknown"], "wait_seconds": 104})
+            assert is_error and "103" in refusal["message"]
             body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": _meta()}}
             listed = (await service.client.post("/mcp", json=body, headers=_headers("tools/list", token="pond"))).json()
             tools = {t["name"]: t for t in listed["result"]["tools"]}
-            assert "28 s here" in tools["exec"]["description"]
+            assert "96 s here" in tools["exec"]["description"]
             assert all(len(t["description"]) <= 120 for t in tools.values()), \
                 {n: len(t["description"]) for n, t in tools.items()}
-            assert tools["exec"]["inputSchema"]["properties"]["timeout_seconds"]["default"] == 28
+            assert tools["exec"]["inputSchema"]["properties"]["timeout_seconds"]["default"] == 60
             assert tools["file_write"]["inputSchema"]["properties"]["newline"]["enum"] == ["crlf", "lf", None]
     run(scenario())
 
@@ -305,3 +305,21 @@ def test_services_do_not_import_the_core():
         for group in re.findall(r"^\s*from \. import ([\w, ]+)", text, re.M):
             modules |= {m.strip() for m in group.split(",")}
         assert not modules & core, (name, modules & core)
+
+
+def test_remaining_budget_reaches_job_wait_over_authenticated_http(tmp_path, monkeypatch):
+    from boring_pondnt.jobs import Jobs
+    seen = []
+    def observe(self, ids, seconds, mode):
+        seen.append((mode, seconds))
+        return {"finished": [], "wait_expired": True}
+    monkeypatch.setattr(Jobs, "wait", observe)
+    async def scenario():
+        async with Service(tmp_path) as service:
+            service.client.headers["pond-budget-ms"] = "500"
+            error, _ = await service.result("job_wait", {"job_ids": ["one"], "wait_seconds": 103, "mode": "any"})
+            assert not error and seen[0][0] == "any" and 0 < seen[0][1] <= .5
+            service.client.headers["pond-budget-ms"] = "0"
+            error, refusal = await service.result("job_wait", {"job_ids": ["one"], "wait_seconds": 103})
+            assert error and refusal["code"] == "not_admitted" and len(seen) == 1
+    run(scenario())

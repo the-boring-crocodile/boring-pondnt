@@ -23,7 +23,7 @@ from contextlib import asynccontextmanager
 
 import anyio
 from pathlib import Path
-from typing import Annotated, Any, Callable
+from typing import Annotated, Any, Callable, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
@@ -34,7 +34,7 @@ from .core_file_tools import register_file_tools
 from boring_service_kit.access import permitted, require
 from boring_service_kit.calllog import CallLog
 from boring_service_kit.http import ServiceConfig, add_config_argument
-from boring_service_kit.pond import attach_heartbeat
+from boring_service_kit.pond import attach_heartbeat, remaining_call_seconds
 from boring_service_kit.tools import READ_ONLY, RUNS, WRITES, as_mcp_tool, default_state_dir, refuse_unknown_arguments
 from boring_service_kit.outcomes import Failed, Outcome, Refused
 
@@ -220,7 +220,6 @@ def create_server(kit: Path | None = None, state_dir: Path | None = None,
             if args["cwd"] is not None:
                 disk.absolute(args["cwd"])
         elif method == "job_wait":
-            within_budget("wait_seconds", args["wait_seconds"])
             jobs.check_wait(args["job_ids"], args["wait_seconds"])
         elif method == "job_output":
             jobs.check_output(args["stream"], args["tail_lines"], args["start_line"], args["line_count"])
@@ -257,7 +256,11 @@ def create_server(kit: Path | None = None, state_dir: Path | None = None,
         )] = exec_default,
     ) -> dict[str, Any]:
         within_budget("timeout_seconds", timeout_seconds)
-        return execs.run(command, default_shell(shell), cwd, timeout_seconds)
+        execs.check_command(command, default_shell(shell), timeout_seconds, execs.TIMEOUT_MAX)
+        remaining = remaining_call_seconds(timeout_seconds)
+        if remaining < 0.1:
+            raise Refused("not_admitted", "no time left to start the command")
+        return execs.run(command, default_shell(shell), cwd, remaining)
 
     @tool(RUNS, "writer")
     def job_start(
@@ -275,7 +278,7 @@ def create_server(kit: Path | None = None, state_dir: Path | None = None,
         return manager().start(command, default_shell(shell), cwd, timeout_seconds)
 
     @tool(READ_ONLY, "reader")
-    @described("Wait for job settlement. wait_expired is a normal wait result; then use job_output for output." + limit)
+    @described("Wait for all jobs. Mode any returns on a settled job or refused ID. finished lists terminal IDs." + limit)
     def job_wait(
         job_ids: Annotated[list[str], Field(
             description="IDs from job_start.",
@@ -287,14 +290,16 @@ def create_server(kit: Path | None = None, state_dir: Path | None = None,
         )],
         wait_seconds: Annotated[float, Field(
             description=(
-                "Seconds to wait for all jobs. Zero reads status immediately. A service may set a "
+                "Maximum seconds to observe the jobs. Zero reads status immediately. A service may set a "
                 "lower limit."
             ),
             json_schema_extra={"minimum": 0, "maximum": jobs.WAIT_MAX},
         )] = wait_default,
+        mode: Literal["all", "any"] = "all",
     ) -> dict[str, Any]:
-        within_budget("wait_seconds", wait_seconds)
-        return manager().wait(job_ids, wait_seconds)
+        jobs.check_wait(job_ids, wait_seconds)
+        limit = min(wait_seconds, budget) if budget is not None else wait_seconds
+        return manager().wait(job_ids, remaining_call_seconds(limit), mode)
 
     @tool(READ_ONLY, "reader")
     def job_output(
@@ -383,6 +388,7 @@ def run_batch(mcp: MCPServer, plain: dict[str, Callable[..., dict[str, Any]]],
         raise Refused("invalid_request", f"timeout_seconds must be 0.1-{BATCH_TIMEOUT_MAX:g}")
     if not 1 <= len(operations) <= BATCH_MAX_STEPS:
         raise Refused("invalid_request", f"operations must list 1-{BATCH_MAX_STEPS} steps")
+    started = time.monotonic()
     prepared: list[tuple[str, str, dict[str, Any]]] = []
     seen: set[str] = set()
     for index, operation in enumerate(operations):
@@ -416,8 +422,7 @@ def run_batch(mcp: MCPServer, plain: dict[str, Callable[..., dict[str, Any]]],
                 raise
         prepared.append((step_id, method, values))
 
-    started = time.monotonic()
-    deadline = started + timeout_seconds
+    deadline = min(started + timeout_seconds, time.monotonic() + remaining_call_seconds(timeout_seconds))
     results: list[dict[str, Any]] = []
     stop_reason = None
     result_chars = 0

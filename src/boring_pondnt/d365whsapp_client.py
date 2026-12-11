@@ -17,14 +17,15 @@ import socket
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Literal
 
 from .d365_entra import EntraError, Response, TokenSource, Transport, read_dpapi_secret, urllib_transport
-from .d365whsapp_protocol import BUTTON_TYPES, Page, ProtocolError, ServiceError, build_request, parse_page, parse_service_error
-from .whs_steps import LOGOFF_STEPS_MAX, View, exit_button
-from .whs_logoff import LogoffItems, LookupError, LookupPending, LOOKUP_SECONDS, MAX_BYTES, configured_buttons, lookup_path, names_from_reply
+from .d365whsapp_protocol import (BUTTON_TYPES, Page, ProtocolError, ServiceError, build_request,
+                                 parse_page, parse_service_error, validate_submission)
+from .whs_steps import LOGOFF_STEPS_MAX, View, blocked_cancel, discards_staged_input, error_recovery_button, exit_button
+from .whs_logoff import Items, LogoffItems, LookupError, LookupPending, LOOKUP_SECONDS, MAX_BYTES, configured_buttons, lookup_path, names_from_reply
 
 SERVICE_PATH = "/api/services/WHSMobileAppServices/WHSMobileAppService"
 STEP_TIMEOUT_DEFAULT = 300.0  # a confirm with work creation took > 28 s live
@@ -180,6 +181,8 @@ class WhsClient:
             raise
 
     def _login_once(self, session: WorkerSession, password: str) -> Page:
+        if session.page is not None and session.page.staged_values:
+            session.page = replace(session.page, staged_values={})
         login_page = self.exchange("", session.company)
         if not login_page.is_login:
             raise WhsError("unexpected_page", f"expected the login page, got {login_page.pattern}", login_page, status='failed')
@@ -197,20 +200,35 @@ class WhsClient:
         return page
 
     def submit(self, worker: str, values: dict[str, str] | None, press: str | None,
-               timeout: float | None = None) -> tuple[Page, bool]:
-        """One step. Returns the next page and whether it came from a recovery login.
-        `timeout`: this step's reply limit (a background run's step: the full step_timeout)."""
+               timeout: float | None = None, *, include_staged: bool = True) -> tuple[Page, bool]:
+        """Stage inputs locally, or send one button press with the inputs on its page."""
         session = self.session(worker)
         with session.lock:
-            if session.page is None:
+            current = session.page
+            if current is None:
                 raise WhsError("no_session", f"worker {worker} has no current page; call whs_login", status='refused')
             try:
-                request = build_request(session.page, values, press, device_id=session.device_id)
+                if press is None and (values or current.staged_values):
+                    staged = current.staged_values | (values or {})
+                    validate_submission(current, staged)
+                    session.page = replace(current, staged_values=staged, choice_readback={})
+                    return session.page, False
+                button = current.control(press) if press is not None else None
+                leaving = button is not None and discards_staged_input(
+                    button.name, button.label, self.logoff_items.buttons)
+                pending = current.staged_values if include_staged and not leaving else {}
+                submitted = pending | (values or {})
+                request = build_request(current, submitted, press, device_id=session.device_id)
             except ProtocolError as exc:
-                raise WhsError(exc.code, str(exc), session.page, status='refused') from None
+                raise WhsError(exc.code, str(exc), current, status='refused') from None
+            if current.staged_values:
+                # A sent request may have run even if its reply is missing.
+                session.page = replace(current, staged_values={}, choice_readback={})
             try:
                 page = self.exchange(request, session.company, timeout)
             except WhsError as exc:
+                if exc.status == "refused":
+                    session.page = current  # the request was refused before dispatch
                 if exc.code == "REQUEST_XML_TAMPERING":
                     raise  # the session is intact; the current page still holds
                 if exc.code == SESSION_BUSY:
@@ -231,6 +249,7 @@ class WhsClient:
                         raise
                     return page, True
                 raise
+            page.choice_readback = _choice_readback(current, page, submitted)
             session.page = page
             if page.is_login:  # the server ended the session (log off, or an unreadable request)
                 with self._lock:
@@ -257,10 +276,12 @@ class WhsClient:
         return names_from_reply(response.status, response.text, response.truncated)
 
     def logoff(self, worker: str) -> Page | None:
-        """Cancel/Back to the main menu and press Log off. Ends the local session either way, except on
-        retry_later (the logoff names are still being looked up; nothing was pressed)."""
+        """Cancel/Back to the main menu and press Log off. Ends the local session either way, except while
+        discovery is pending or the same exit returned the same page."""
         session = self.session(worker)
         page = session.page
+        recovering = (page is not None and page.pattern not in ("Menu", "Login")
+                      and (page.message or {}).get("kind") == "error")
         items = None
         keep = False
         last = None
@@ -268,14 +289,17 @@ class WhsClient:
             for _ in range(LOGOFF_STEPS_MAX):
                 if page is None or page.is_login:
                     return page
-                if items is None:
+                buttons = view_of(page).buttons
+                direct = error_recovery_button(buttons, page.pattern == "Menu") if recovering else None
+                if items is None and direct is None:
                     try:
                         items = self.logoff_items.get(session.company, worker, self._logoff_names)
                     except LookupPending as pending:
                         keep = True
-                        raise WhsError("retry_later", str(pending), page, status='refused') from None
-                buttons = view_of(page).buttons
-                press = exit_button(buttons, items.names + tuple(self.logoff_items.buttons),
+                        raise WhsError("retry_later", pending.during_exit(last is not None), page,
+                                       status="refused" if last is None else "failed") from None
+                evidence = items or Items(failure="discovery deferred while using the visible exit")
+                press = direct or exit_button(buttons, evidence.names + tuple(self.logoff_items.buttons),
                                     acknowledge=page.pattern not in ("Menu", "Login") and not page.inputs()
                                     and "?" not in str(page.summary().get("title", "")) + str((page.message or {}).get("text", "")))
                 # never a menu entry, never the OK that answers a question ("Complete work?")
@@ -285,13 +309,16 @@ class WhsClient:
                 seen = (page.pattern, page.step.get("id", ""), str(page.summary().get("title", "")), tuple(buttons), press)
                 if seen == last:  # the same button on the same page again: it does not lead out
                     keep = True
+                    reason = blocked_cancel(view_of(page), press)
+                    if reason:
+                        raise WhsError("stuck_server_state", reason, page, status="failed")
                     raise WhsError("stuck", f"{press!r} did not leave this page; not pressed again. " +
-                                   items.stuck(buttons, self.logoff_items.buttons) +
+                                   evidence.stuck(buttons, self.logoff_items.buttons) +
                                    "; the session stays there", page, status='failed')
                 last = seen
-                page, _ = self.submit(worker, None, press)
+                page, _ = self.submit(worker, None, press, include_staged=False)
             raise WhsError("stuck", f"not logged off after {LOGOFF_STEPS_MAX} steps; " +
-                           items.stuck(view_of(page).buttons, self.logoff_items.buttons), page, status='failed')
+                           evidence.stuck(view_of(page).buttons, self.logoff_items.buttons), page, status='failed')
         except WhsError as error:
             if error.status == "refused" and not keep:
                 # This call still ends the local session in finally. A safe inner
@@ -306,6 +333,24 @@ class WhsClient:
                         self.sessions.pop(worker.strip().upper(), None)
 
 
+def _choice_readback(before: Page, after: Page, submitted: dict[str, str]) -> dict[str, dict[str, str | None]]:
+    """Report only the returned selection of a uniquely identified combobox on the same workflow."""
+    same_workflow = (before.pattern, before.menu_item, before.title) == (after.pattern, after.menu_item, after.title)
+    if (before.control("Quarantine") and before.step.get("id") in ("UOM", "Confirmation")
+            and after.step.get("id") == "LocOrLP"):
+        same_workflow = False  # the scan page shows defaults for the next license plate
+    report: dict[str, dict[str, str | None]] = {}
+    for name, requested in submitted.items():
+        original = before.control(name)
+        if original is None or original.type != "combobox":
+            continue
+        matches = [control for control in after.controls if control.name == name] if same_workflow else []
+        selected = (matches[0].selected or None) if len(matches) == 1 and matches[0].type == "combobox" else None
+        state = "unavailable" if selected is None else ("matched" if selected == requested else "different")
+        report[name] = {"requested": requested, "selected": selected, "state": state}
+    return report
+
+
 def view_of(page: Page) -> View:
     """The protocol page as whs_steps sees it: everything is visible."""
     return View(
@@ -314,7 +359,8 @@ def view_of(page: Page) -> View:
         title=str(page.summary().get("title", "")),
         message_text=(page.message or {}).get("text", ""),
         message_kind=(page.message or {}).get("kind", ""),
-        fields={c.name: c.data for c in page.controls},
+        fields={c.name: c.selected if c.type == "combobox" else c.data for c in page.controls} | page.staged_values,
+        password_fields={c.name for c in page.controls if c.type == "password"},
         labels={c.name: c.label for c in page.controls},
         buttons=[(c.name, c.label) for c in page.controls if c.enabled and c.type in BUTTON_TYPES],
     )

@@ -1,10 +1,10 @@
 """The Warehouse Management mobile app protocol, without I/O.
 
 The server (WHSMobileAppServiceFacade.getNextFormHandHeld) answers with one XML
-page. The client sends that same page back: every control, in order, with
-only the data of enabled input controls changed and the pressed button's data
-set to "1". The server stores a check of what it sent and rejects anything
-else as REQUEST_XML_TAMPERING.
+page. The client echoes every control in order, writes input values to the data
+slot, and sets the pressed button's data to "1". For Status change it also
+echoes the server's selected values in the combo data slots used by the
+posting logic. The remaining attributes retain the page's server values.
 
 Trap: the server writes raw TAB characters inside attribute values. An XML
 parser normalizes them to spaces, which changes read-only labels. So TAB, LF
@@ -19,6 +19,8 @@ import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from typing import Any
+
+from .whs_secrets import masked
 
 BUTTON_CLICKED = "1"
 BUTTON_TYPES = ("button", "detourbutton")
@@ -66,9 +68,9 @@ class Control:
         if self.label and self.label.strip() != self.name:
             out["label"] = self.label.strip()
         if self.data and self.type != "password":
-            out["data"] = self.data
+            out["data"] = masked(self.name, self.data)
         if self.selected:
-            out["selected"] = self.selected
+            out["selected"] = masked(self.name, self.selected, self.type == "password")
         if not self.enabled:
             out["readonly"] = True
         if self.error:
@@ -93,6 +95,8 @@ class Page:
     session: bool = False
     warehouse: dict[str, str] = field(default_factory=dict)
     device_id: str = ""
+    staged_values: dict[str, str] = field(default_factory=dict, repr=False)
+    choice_readback: dict[str, dict[str, str | None]] = field(default_factory=dict, repr=False)
 
     def control(self, name: str) -> Control | None:
         return next((c for c in self.controls if c.name == name), None)
@@ -186,15 +190,8 @@ def parse_page(xml: str) -> Page:
                 device_id=device.get("DeviceId", "") if device is not None else "")
 
 
-def build_request(page: Page, values: dict[str, str] | None = None, press: str | None = None,
-                  device_id: str | None = None) -> str:
-    """The page echoed back with `values` filled in and `press` clicked.
-
-    Refuses locally what the server would reject or misread: unknown, read-only
-    or non-input fields, values longer than the field, a button that is not an
-    enabled button. The page itself is not changed.
-    """
-    values = dict(values or {})
+def validate_submission(page: Page, values: dict[str, str], press: str | None = None) -> None:
+    """Check inputs against the page before staging or sending them."""
     by_name = {c.name: c for c in page.controls}
     for name, value in values.items():
         control = by_name.get(name)
@@ -210,17 +207,59 @@ def build_request(page: Page, values: dict[str, str] | None = None, press: str |
             raise ProtocolError(f"value for {name!r} holds a control character the request cannot carry")
         if control.length > 0 and len(value) > control.length:
             raise ProtocolError(f"{name!r} takes at most {control.length} characters", code="limit")
+        if control.type == "combobox" and value:
+            # D365 can echo submitted data after validation while selected
+            # still identifies the previous choice.
+            options = set(control.data.split("||")) | {control.selected}
+            options.discard("")
+            if not options:
+                raise ProtocolError(f"no choices available for {name!r}; the requested option cannot be verified",
+                                    code="conflict")
+            if "||" in value or value not in options:
+                raise ProtocolError(f"no exact option for {name!r}; inspect the screen's choices", code="not_found")
     if press is not None:
         control = by_name.get(press)
         if control is None or control.type not in BUTTON_TYPES:
             raise ProtocolError(f"no button {press!r} on this page; buttons: {', '.join(page.buttons()) or 'none'}", code="not_found")
         if not control.enabled:
             raise ProtocolError(f"button {press!r} is disabled", code="conflict")
-    root = _copy(page.root)
-    names = [node.get("name", "") for node in root.find("Controls").findall("Control")]  # type: ignore[union-attr]
+    names = [control.name for control in page.controls]
     for name in list(values) + ([press] if press is not None else []):
         if names.count(name) > 1:  # the echo would write every control of that name, a label included
             raise ProtocolError(f"{name!r} names more than one control on this page; nothing was sent", code="ambiguous")
+
+
+def _status_choice_data(page: Page, press: str | None) -> dict[str, str]:
+    """Echo the current From/To choices for the Status change submit."""
+    step = page.step.get("id")
+    if press != "OK" or step not in ("UOM", "Confirmation") or page.control("Quarantine") is None:
+        return {}
+    choices = {}
+    for name, enabled in (("FromInventoryStatus", False), ("InventStatusId", True)):
+        if enabled and step != "Confirmation":
+            continue
+        controls = [control for control in page.controls if control.name == name]
+        if len(controls) != 1:
+            continue
+        control = controls[0]
+        if control.type != "combobox" or control.enabled != enabled or control.error or not control.selected:
+            continue
+        if control.selected in control.data.split("||"):
+            # The server expects the selected value as the data of a read-only combo too.
+            choices[name] = control.selected
+        elif not enabled and step == "Confirmation":
+            raise ProtocolError("From Status is not an offered option; cancel and rescan the license plate",
+                                code="conflict")
+    return choices
+
+
+def build_request(page: Page, values: dict[str, str] | None = None, press: str | None = None,
+                  device_id: str | None = None) -> str:
+    """Echo the page with input data, current status choices and the pressed button."""
+    values = values or {}
+    validate_submission(page, values, press)
+    values = _status_choice_data(page, press) | values
+    root = _copy(page.root)
     for node in root.find("Controls").findall("Control"):  # type: ignore[union-attr]
         name = node.get("name", "")
         if name in values:

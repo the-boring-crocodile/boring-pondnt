@@ -35,6 +35,13 @@ if (-not $WhatIf) {
         exit 1
     }
 }
+function Can-Ask($hostName, $inputRedirected) {
+    return ($hostName -ne 'Windows PowerShell ISE Host' -and -not $inputRedirected)
+}
+if (-not $WhatIf -and -not $Yes -and -not (Can-Ask $Host.Name ([Console]::IsInputRedirected))) {
+    Write-Host 'Setup asks yes/no questions and needs an interactive PowerShell console (Run as administrator), not PowerShell ISE or redirected input. Rerun there, or pass -Yes to answer yes to every question.' -ForegroundColor Red
+    exit 1
+}
 $env:PYTHONUTF8 = '1'
 $root = $PSScriptRoot
 $python = Join-Path $root 'python\python.exe'

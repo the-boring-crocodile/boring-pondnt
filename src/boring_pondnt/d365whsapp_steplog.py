@@ -24,12 +24,10 @@ from pathlib import Path
 from typing import Any
 
 from .d365whsapp_protocol import MESSAGE_CONTROL, Page
+from .whs_secrets import MASK, SECRET_NAME_PATTERN as SECRET_NAME_PATTERN, masked, secret
 
 MAX_BYTES = 1024 * 1024
 TAIL_BYTES = 64 * 1024
-MASK = "***"
-SECRET_NAME_PATTERN = r"password|passwd|secret|pin\b|pincode|pin_"
-_SECRET_NAME = re.compile(SECRET_NAME_PATTERN, re.IGNORECASE)
 _UNSAFE = re.compile(r"[^A-Z0-9_.-]")
 
 
@@ -39,16 +37,6 @@ def _file_name(worker: str) -> str:
     if name != key:  # 'A B' and 'A_B' are two workers: two files
         name += "-" + hashlib.sha256(key.encode()).hexdigest()[:8]
     return f"steps-{name}.log"
-
-
-def secret(name: str, password_control: bool = False) -> bool:
-    """The one masking rule, for the log and for form results: a password control, or a name
-    that says password, secret or PIN."""
-    return password_control or bool(_SECRET_NAME.search(name))
-
-
-def masked(name: str, value: Any, password_control: bool = False) -> Any:
-    return MASK if value and secret(name, password_control) else value
 
 
 @dataclass

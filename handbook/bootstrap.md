@@ -16,10 +16,11 @@ outranks a rule.
 Read the project's own instructions and current handoff next. If a required
 read fails or is incomplete, name the gap instead of announcing readiness.
 
-Everything Visual Studio manages is handled through VS/GitHub Copilot
-tooling. Missing or failed IDE tooling does not authorize a pondNT or shell
-workaround. The operational boundary is in [visualstudio.md](visualstudio.md);
-read it before working with a solution, metadata, build or IDE problem.
+Before editing model files, check whether Visual Studio is running with the
+model's solution open. In that case use VS/Copilot tools so VS stays in sync
+with its buffers, project membership and designer. For a model developed
+without VS, use pondNT file and D365 tools. Read [visualstudio.md](visualstudio.md)
+for the workflow and [d365.md](d365.md) for the metadata rules in both cases.
 
 Read the guide your task needs:
 - Engineering, investigation, reports: [practice.md](practice.md).
@@ -31,7 +32,8 @@ Read the guide your task needs:
 
 Establish the goal, authority and smallest useful verification. Inspect the
 current branch, source/package mapping, pending changes and relevant versions.
-For D365, identify the model/package, company/environment and any active build.
+For D365, call `d365_job` without an ID for the installed application and
+platform builds and active jobs. Identify the model/package and company.
 Before resuming, check retained jobs; a lost response does not mean they stopped.
 
 The present request owns the goal. After a branch or project switch, distinguish

@@ -234,3 +234,69 @@ def test_d365_writer_dispatches(tmp_path, index):  # noqa: F811
         assert "job:build" in service.record and "sql" in service.record
     run(scenario())
 
+@pytest.mark.parametrize("service_name", ["web", "whs"])
+def test_scenario_receipt_uses_the_scenario_writer_grant(tmp_path, service_name):
+    from dataclasses import replace
+
+    from boring_pondnt import d365web_server, d365whsapp_server
+    from boring_pondnt.d365whsapp_client import WhsClient
+    from test_d365web_server import FakeClient
+    from test_d365whsapp_client import CONFIG, FakeAos
+
+    class ReceiptService(RoleService):
+        def make_server(self, auth):
+            self.cp.tokens["pond"]["role"] = self.role
+            if service_name == "web":
+                client = FakeClient()
+                client.scenario_receipt = lambda run_id=None: {"run_state": "completed"}
+                return d365web_server.create_server(client, state_dir=self.tmp_path, **auth)
+            backend = WhsClient(replace(CONFIG), transport=FakeAos(), secret=lambda: "synthetic")
+            return d365whsapp_server.create_server(backend, state_dir=self.tmp_path, **auth)
+
+    tool = f"{service_name}_scenario_receipt"
+    args = {} if service_name == "web" else {"worker": "W1"}
+
+    async def scenario():
+        async with ReceiptService(tmp_path, "reader") as reader:
+            assert forbidden(await reader.result(tool, args))
+        async with ReceiptService(tmp_path, "writer") as writer:
+            error, result = await writer.result(tool, args)
+            if service_name == "web":
+                assert not error and result["run_state"] == "completed"
+            else:
+                assert error and result["code"] == "not_found"
+
+    run(scenario())
+
+
+
+def test_web_wait_requires_the_pending_operations_grant(tmp_path):
+    from boring_pondnt import d365web_server
+    from boring_pondnt.d365web_client import BROWSER, Config, WebClient
+
+    client = WebClient(Config(url="https://example.test"))
+
+    class BrowserService(RoleService):
+        def make_server(self, auth):
+            self.cp.tokens["pond"]["role"] = self.role
+            return d365web_server.create_server(client, state_dir=self.tmp_path, **auth)
+
+    def ready(operation):
+        client.runs.start(BROWSER, operation, lambda: {"result": operation}, refuse=lambda _: AssertionError())
+
+    async def scenario():
+        ready("web_run_scenario")
+        async with BrowserService(tmp_path, "reader") as reader:
+            assert forbidden(await reader.result("web_wait", {}))
+        async with BrowserService(tmp_path, "writer") as writer:
+            error, data = await writer.result("web_wait", {})
+            assert not error and data == {"result": "web_run_scenario"}
+        ready("web_state")
+        async with BrowserService(tmp_path, "reader") as reader:
+            error, data = await reader.result("web_wait", {})
+            assert not error and data == {"result": "web_state"}
+
+    try:
+        run(scenario())
+    finally:
+        client.shutdown()

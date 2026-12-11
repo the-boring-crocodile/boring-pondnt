@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Callable
 import json
 import re
+from tempfile import TemporaryDirectory
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -10,7 +11,9 @@ from typing import Annotated, Any
 from . import __version__
 from . import d365_logs as log_sources
 from . import sqlserver
+from .d365_versions import installed_builds
 from pydantic import Field, StrictInt
+from boring_service_kit.pond import remaining_call_seconds
 from .d365 import NAME, TAIL_LINES_DEFAULT, TAIL_LINES_MAX, WAIT_SECONDS_MAX, Jobs, Session, check_tail_lines, checked_name, ps_quote
 from boring_service_kit.tools import READ_ONLY, RUNS, WRITES
 from boring_service_kit.outcomes import Failed, Outcome, Refused
@@ -24,6 +27,7 @@ COMPILER_ROWS_DEFAULT, COMPILER_ROWS_MAX = 50, 500
 DRY_RUN_CHARS = 4000
 MESSAGE_CHARS = 500
 RESULT_FILES = {"compile": "Dynamics.AX.*.xppc.xml", "best_practice": "Dynamics.AX.*.xppbp.xml"}
+JOB_RESULT_KINDS = {"build": "compile", "best_practice": "best_practice"}
 KINDS = (*RESULT_FILES, "sync")
 SYNC_STEPS_MAX = 60
 SYNC_LOGS = ("SyncEngine.exe_ErrOutput.log", "SyncEngine.exe_StdOutput.log")
@@ -116,6 +120,13 @@ def diagnostics(path: Path, module: str, kind: str, warnings: bool, limit: int) 
     return {"module": module, "kind": kind, "file": str(path), "written": written, "totals": totals,
             "rows": rows[:limit],
             "shown": min(len(rows), limit), "truncated": len(rows) > limit}
+
+
+def latest_diagnostic(paths: list[Path], kind: str) -> Path:
+    try:
+        return max(paths, key=lambda path: path.stat().st_mtime_ns)
+    except OSError as error:
+        raise Failed("unreadable", f"cannot select the latest {kind} results: {error}") from None
 
 
 # SyncEngine's logs as d365fo.tools leaves them (-LogPath): an entry starts with "Log level - <Level> |",
@@ -227,22 +238,31 @@ def register_tools(tool: Callable[..., Any], session: Session, jobs: Jobs,
     run_max = int(bounded(RUN_TIMEOUT_MAX))
     sql_max = int(bounded(sqlserver.TIMEOUT_MAX))
 
-    def dry(script: str) -> dict[str, Any]:
+    def dry(script: str, preview_paths: tuple[Path, Path] | None = None) -> dict[str, Any]:
         """d365fo.tools' -OutputCommandOnly writes the command straight to the host (no stream): take
         those lines from the session's stdout. They carry SQL passwords -- `tool` masks the result."""
         value, host = session.call(f"{script} -OutputCommandOnly", with_host=True)
         lines = [str(line) for line in host + _as_list(value) if str(line).strip()]
-        command = redact("\n".join(lines).strip())  # before cutting: a cut must never split a password
+        command = "\n".join(lines).strip()
+        if preview_paths is not None:
+            scratch_path, displayed_path = preview_paths
+            command = command.replace(str(scratch_path), str(displayed_path))
+        command = redact(command)  # before cutting: a cut must never split a password
         result: dict[str, Any] = {"dry_run": True, "command": command[:DRY_RUN_CHARS], "chars": len(command)}
         if len(command) > DRY_RUN_CHARS:
             result["truncated"] = True  # a module sync lists every entity: ~0.5 MB on the dev box
         return result
 
-    def act(kind: str, script: str, dry_run: bool) -> dict[str, Any]:
+    def act(kind: str, module: str, script: str, dry_run: bool) -> dict[str, Any]:
         if dry_run:
-            return dry(script)
+            logs = jobs.diagnostics_folder("JOB_ID", module)
+            # d365fo.tools creates LogPath even with -OutputCommandOnly.
+            with TemporaryDirectory(prefix="pondnt-d365-preview-") as temporary:
+                scratch = Path(temporary)
+                result = dry(f"{script} -LogPath {ps_quote(str(scratch))}", (scratch, logs))
+            return {**result, "note": "JOB_ID in the log path is assigned when the job starts."}
         session.ensure_ready()
-        return jobs.start(kind, script)
+        return jobs.start(kind, script, module=module)
 
     @tool(RUNS, "writer")
     def d365_build(
@@ -253,22 +273,20 @@ def register_tools(tool: Callable[..., Any], session: Session, jobs: Jobs,
         include_reports: Annotated[bool, Field(description="Also build reports.")] = False,
         dry_run: Annotated[bool, Field(description="Show the command without starting the job.")] = False,
     ) -> dict[str, Any]:
-        """Start a package build job. Poll d365_job, then read diagnostics with d365_results(kind=compile)."""
+        """Start a package build. Poll d365_job and pass its job ID to d365_results."""
         name = checked_name("module", module)
-        logs = state / "d365-logs" / name
-        if not dry_run:
-            logs.mkdir(parents=True, exist_ok=True)
-        script = f"Invoke-D365ModuleBuild -Module {ps_quote(name)} -LogPath {ps_quote(str(logs))}"
+        script = f"Invoke-D365ModuleBuild -Module {ps_quote(name)}"
         if include_reports:
             script += " -IncludeReports"
-        return act("build", script, dry_run)
+        return act("build", name, script, dry_run)
 
     @tool(READ_ONLY, "reader")
     def d365_results(
         module: Annotated[str | None, Field(
-            description="Package name. Required for compile and best_practice. Ignored for sync.",
+            description="Package name, inferred with job_id. Ignored for sync.",
         )] = None,
-        kind: Annotated[str, Field(json_schema_extra={"enum": KINDS})] = "compile",
+        kind: Annotated[str | None, Field(description="Defaults to compile or the job's kind.",
+                                          json_schema_extra={"enum": (*KINDS, None)})] = None,
         warnings: Annotated[bool | None, Field(
             description="Include warnings. Defaults to true for best_practice, false otherwise.",
         )] = None,
@@ -276,12 +294,44 @@ def register_tools(tool: Callable[..., Any], session: Session, jobs: Jobs,
             description="Maximum diagnostic rows.",
             json_schema_extra={"minimum": 1, "maximum": COMPILER_ROWS_MAX},
         )] = COMPILER_ROWS_DEFAULT,
+        job_id: Annotated[str | None, Field(description="Read diagnostics for this build or best-practice job.")] = None,
     ) -> dict[str, Any]:
-        """Read the latest compile, best-practice or sync diagnostics. Match the result's file and time to your run."""
+        """Read build or best-practice diagnostics by job ID, or the latest compatible file or sync log."""
         if not 1 <= limit <= COMPILER_ROWS_MAX:
             raise Refused("invalid_request", f"limit must be 1-{COMPILER_ROWS_MAX}")
-        if kind not in KINDS:
+        if kind is not None and kind not in KINDS:
             raise Refused("invalid_request", "kind is compile, best_practice or sync", kind=kind)
+        if job_id is not None:
+            job = jobs.diagnostic_job(job_id)
+            actual_kind = JOB_RESULT_KINDS[job.kind]
+            assert job.module is not None
+            if ((kind is not None and kind != actual_kind)
+                    or (module is not None and checked_name("module", module).casefold() != job.module.casefold())):
+                raise Refused("not_found", "job does not match the requested diagnostic kind or module", job_id=job_id)
+            binding = {"job_id": job_id, "module": job.module, "kind": actual_kind}
+            if not job.done.is_set():
+                return {**binding, "settled": False,
+                        "note": "Job has not settled. Diagnostics are partial; check again after settlement."}
+            outcome = {"job_state": job.state, "exit_code": job.exit_code, "timed_out": job.timed_out}
+            if job.cleanup_error is not None:
+                return {**binding, **outcome, "settled": False, "cleanup_confirmed": False,
+                        "note": "Job cleanup could not be confirmed. Diagnostics may be partial. Inspect d365_job."}
+            try:
+                directory = jobs.diagnostics_folder(job_id, job.module)
+                owned = jobs.folder.resolve() / directory.relative_to(jobs.folder)
+                # A linked result elsewhere is not evidence from this job.
+                found = [path for path in directory.rglob(RESULT_FILES[actual_kind])
+                         if path.resolve().is_relative_to(owned)]
+            except (OSError, RuntimeError) as error:
+                raise Failed("unreadable", f"cannot inspect this job's diagnostics: {error}", job_id=job_id) from None
+            if not found:
+                raise Refused("not_found", "job has settled and has no retained diagnostics; inspect d365_job for "
+                              "the exit status and log tail", job_id=job_id, **outcome)
+            path = latest_diagnostic(found, actual_kind)
+            show_warnings = actual_kind == "best_practice" if warnings is None else warnings
+            return {**diagnostics(path, job.module, actual_kind, show_warnings, limit),
+                    **binding, **outcome, "settled": True, "log_source": "pondnt"}
+        kind = "compile" if kind is None else kind
         if kind == "sync":  # one sync engine per box: the last run, whatever it synced
             result = sync_results(state / "d365-logs" / "sync", bool(warnings), limit)
             pending = jobs.pending("sync")
@@ -292,7 +342,8 @@ def register_tools(tool: Callable[..., Any], session: Session, jobs: Jobs,
             raise Refused("invalid_request", f"{kind} results need the module")
         name = checked_name("module", module)
         pattern = RESULT_FILES[kind]
-        found = list((state / "d365-logs" / name).glob(f"**/{pattern}"))
+        found = list((state / "d365-logs" / name).rglob(pattern))
+        found.extend(jobs.managed_diagnostics(name, pattern))
         # A newer IDE build can coexist with older pondNT logs. Search both owners;
         # a log's freshness still does not associate it with a particular source revision.
         package_path = None
@@ -314,10 +365,7 @@ def register_tools(tool: Callable[..., Any], session: Session, jobs: Jobs,
             raise Refused("not_found", f"no compatible {kind} results found; inspect the actual build/check "
                           "diagnostics in Visual Studio before deciding whether another run is needed",
                           module=module)
-        try:
-            path = max(found, key=lambda p: p.stat().st_mtime_ns)
-        except OSError as error:
-            raise Failed("unreadable", f"cannot select the latest {kind} results: {error}") from None
+        path = latest_diagnostic(found, kind)
         # best practice reports only warnings: show them unless asked not to
         show_warnings = (kind == "best_practice") if warnings is None else warnings
         result = diagnostics(path, module, kind, show_warnings, limit)
@@ -370,14 +418,10 @@ def register_tools(tool: Callable[..., Any], session: Session, jobs: Jobs,
         )],
         dry_run: Annotated[bool, Field(description="Show the command without starting the job.")] = False,
     ) -> dict[str, Any]:
-        """Start a model check job. Poll d365_job, then call d365_results(kind=best_practice)."""
+        """Start a model check. Poll d365_job and pass its job ID to d365_results."""
         name = checked_name("module", module)
-        logs = state / "d365-logs" / name
-        if not dry_run:
-            logs.mkdir(parents=True, exist_ok=True)
-        script = (f"Invoke-D365BestPractice -Module {ps_quote(name)} -Model {ps_quote(checked_name('model', model))} "
-                  f"-LogPath {ps_quote(str(logs))}")
-        return act("best_practice", script, dry_run)
+        script = f"Invoke-D365BestPractice -Module {ps_quote(name)} -Model {ps_quote(checked_name('model', model))}"
+        return act("best_practice", name, script, dry_run)
 
     @tool(RUNS, "writer")
     def d365_run(
@@ -440,17 +484,17 @@ def register_tools(tool: Callable[..., Any], session: Session, jobs: Jobs,
             json_schema_extra={"minimum": 0, "maximum": WAIT_SECONDS_MAX},
         )] = 0,
     ) -> dict[str, Any]:
-        """Read jobs or wait for one to finish. Omit job_id to list. stop changes job state and needs a writer."""
-        if not 0 <= wait_seconds <= wait_max:
-            raise Refused("invalid_request", f"wait_seconds must be 0-{wait_max:g} here")
+        """List jobs and D365 builds, or wait for one job. Stopping needs a writer."""
+        if not 0 <= wait_seconds <= WAIT_SECONDS_MAX:
+            raise Refused("invalid_request", f"wait_seconds must be 0-{WAIT_SECONDS_MAX:g}")
         if job_id is None:
             if stop or wait_seconds != 0:
                 raise Refused("invalid_request", "stop/wait requires job_id")
-            return {"jobs": jobs.list()}
+            return {"jobs": jobs.list(), "installed_builds": installed_builds(session)}
         if stop and wait_seconds != 0:
             raise Refused("invalid_request", "choose stop or wait, not both")
         check_tail_lines(tail_lines)  # refuse invalid output options before stop can have effects
-        status = stop_job(job_id) if stop else jobs.wait(job_id, wait_seconds)
+        status = stop_job(job_id) if stop else jobs.wait(job_id, remaining_call_seconds(min(wait_seconds, wait_max)))
         return {**status, "tail": jobs.tail(job_id, tail_lines)}
 
     @tool(READ_ONLY, "reader")

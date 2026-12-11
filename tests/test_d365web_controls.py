@@ -134,7 +134,9 @@ def test_a_bad_path_is_refused_before_anything_runs(path):
 
 
 def test_a_scenario_takes_a_tree_step():
-    check_steps([{"op": "tree", "path": ["Bank", "${child}"], "tree": "TreeKeys"}], {"child": "Fees"})
+    check_steps([{"op": "tree", "path": ["Bank", "${child}"], "tree": "TreeKeys", "checked": False}], {"child": "Fees"})
+    with pytest.raises(D365WebError, match="expected true or false"):
+        check_steps([{"op": "tree", "path": ["Bank", "Fees"], "checked": "false"}])
 
 
 # --- reference groups ---------------------------------------------------------------------------------

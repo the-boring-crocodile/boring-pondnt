@@ -13,7 +13,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from .d365whsapp_steplog import MASK, Entry, describe, describe_values as _describe_values, masked
+from .d365whsapp_steplog import Entry, describe, describe_values as _describe_values
+from .whs_secrets import masked
 from .whs_steps import View
 
 BUTTON_ROLES = {"CommandButton", "Button", "MenuItemButton"}
@@ -62,7 +63,8 @@ def public_applied(applied: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def public(page: dict[str, Any]) -> dict[str, Any]:
     result = {k: v for k, v in page.items() if not k.startswith("_") and v not in ({}, [], "")}
     if "fields" in result:
-        result["fields"] = {k: masked(k, v) for k, v in result["fields"].items()}
+        passwords = set(page.get("_passwords") or ())
+        result["fields"] = {k: masked(k, v, k in passwords) for k, v in result["fields"].items()}
     return result
 
 
@@ -80,15 +82,14 @@ def view_of(page: dict[str, Any]) -> View:
         labels=labels,
         buttons=[(name, texts.get(name, "")) for name in page.get("buttons") or []],
         step_names=list(page.get("_names") or []),
+        password_fields=set(page.get("_passwords") or ()),
     )
 
 
 def describe_values(values: dict[str, Any] | None, page: dict[str, Any] | None) -> str:
     """{label [name]: value} for the step log, against a form page; a password-type field is masked
     by its kind even when its name does not say password."""
-    secret_inputs = set((page or {}).get("_passwords") or ())
-    shown = {k: (MASK if v and k in secret_inputs else v) for k, v in (values or {}).items()}
-    return _describe_values(shown or values, (page or {}).get("labels") or {})
+    return _describe_values(values, (page or {}).get("labels") or {}, (page or {}).get("_passwords") or ())
 
 
 def describe_page(page: dict[str, Any]) -> list[str]:
@@ -97,7 +98,8 @@ def describe_page(page: dict[str, Any]) -> list[str]:
     labels = page.get("labels") or {}
     readonly = set(page.get("readonly") or [])
     fields = page.get("fields") or {}
-    entries = [Entry(name, str(labels.get(name, "")), value, readonly=name in readonly)
+    passwords = set(page.get("_passwords") or ())
+    entries = [Entry(name, str(labels.get(name, "")), value, password=name in passwords, readonly=name in readonly)
                for name, value in fields.items()]
     if page["page"] != "Menu":
         entries += [Entry(name, value=label) for name, label in labels.items() if name not in fields and label]

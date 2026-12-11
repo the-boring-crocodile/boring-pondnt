@@ -136,15 +136,14 @@ def test_submit_respects_actual_setter_result(web, tmp_path, outcome, budget):
         assert error and result["code"] == "set_incomplete"
         assert pressed == []
         assert result["applied"][0]["differs"] is True
+        assert typed == ["B1"]
+        assert result["stopped_at"] == "Batch"
+        assert result["stop_reason"] == ("validation" if outcome == "warning" else "unverified")
         if outcome == "warning":
-            assert typed == ["B1"]
-            assert result["stopped_at"] == "Batch"
             assert result["new_messages"][0]["severity"] == "warning"
-        else:
-            assert typed == ["B1", "7"]
 
 
-def test_login_stops_on_rejected_values_and_masks_password(web, tmp_path):
+def test_login_stops_before_typing_password_if_the_worker_did_not_take(web, tmp_path):
     backend = FormBackend(web)
     typed, pressed = setting_fixture(web, backend, "differs")
     server = create_server(backend, tmp_path, log_calls=True)
@@ -153,8 +152,8 @@ def test_login_stops_on_rejected_values_and_masks_password(web, tmp_path):
         web.runs.get(BROWSER).future.exception(timeout=5)
         error, result = call(server, "whs_screen", {"worker": "W1"})
     assert error and result["code"] == "set_incomplete"
-    assert typed == ["W1", "s3cret"] and pressed == []
-    assert result["applied"][1]["value"] == "***"
+    assert typed == ["W1"] and pressed == []
+    assert [item["field"] for item in result["applied"]] == ["UserId"]
     assert "s3cret" not in str(result)
     assert "s3cret" not in (tmp_path / "whs-steps/steps-W1.log").read_text()
 
@@ -167,6 +166,75 @@ def test_valid_login_presses_once(web, tmp_path):
     error, result = call(server, "whs_login", {"worker": "W1", "password": "s3cret"})
     assert not error and pressed == ["Login"]
     assert typed == ["W1", "s3cret"]
+
+
+def warehouse_fixture(web, monkeypatch, current="24", *, restore=True):
+    backend = FormBackend(web)
+    menu = {"page": "Menu", "title": "Main Menu", "buttons": ["Change Warehouse", "Log off"]}
+    picker = {"page": "work", "title": "Change warehouse", "buttons": ["OK", "CancelExitProcess"],
+              "fields": {"InventLocation": current}}
+    pages = iter((picker, menu.copy() if restore else picker))
+    monkeypatch.setattr(backend, "_op_login", lambda *args: menu.copy())
+    monkeypatch.setattr(backend, "_page", lambda: next(pages))
+    pressed = []
+    monkeypatch.setattr(backend, "_press", pressed.append)
+
+    @contextmanager
+    def tab(worker):
+        yield None
+
+    monkeypatch.setattr(backend, "_tab", tab)
+    return backend, pressed
+
+
+@pytest.mark.parametrize("restore", [True, False])
+def test_form_login_checks_the_warehouse_only_after_restoring_the_menu(web, tmp_path, monkeypatch, restore):
+    web.budget = 2
+    backend, pressed = warehouse_fixture(web, monkeypatch, restore=restore)
+    server = create_server(backend, tmp_path)
+    error, result = call(server, "whs_login", {"worker": "W1", "password": "1", "expected_warehouse": "24"})
+    assert pressed == ["Change Warehouse", "CancelExitProcess"]
+    if restore:
+        assert not error and result["warehouse"] == "24" and result["warehouse_verified"] is True
+        assert result["title"] == "Main Menu"
+    else:
+        assert error and result["reason"] == "warehouse_unverified"
+        assert result["page"]["title"] == "Change warehouse"
+
+
+def test_form_login_collected_by_screen_still_checks_the_warehouse(web, tmp_path, monkeypatch):
+    backend, pressed = warehouse_fixture(web, monkeypatch, current="24")
+    release = threading.Event()
+
+    def delayed_press(name):
+        if name == "Change Warehouse":
+            assert release.wait(5)
+        pressed.append(name)
+
+    monkeypatch.setattr(backend, "_press", delayed_press)
+    server = create_server(backend, tmp_path)
+    try:
+        error, result = call(server, "whs_login", {"worker": "W1", "password": "1", "expected_warehouse": "99"})
+        assert error and result["code"] == "step_running"
+        release.set()
+        assert web.runs.get(BROWSER).future.exception(timeout=5) is not None
+        error, result = call(server, "whs_screen", {"worker": "W1"})
+        assert error and result["reason"] == "warehouse_mismatch"
+        assert result["actual_warehouse"] == "24" and result["page"]["title"] == "Main Menu"
+        assert pressed == ["Change Warehouse", "CancelExitProcess"]
+    finally:
+        release.set()
+
+
+def test_form_login_does_not_walk_out_of_a_resumed_work_page_to_check_warehouse(web, tmp_path, monkeypatch):
+    web.budget = 2
+    backend = FormBackend(web)
+    resumed = {**page_from_form(FORM_S1), "resumed": True}
+    monkeypatch.setattr(backend, "_op_login", lambda *args: resumed)
+    server = create_server(backend, tmp_path)
+    error, result = call(server, "whs_login", {"worker": "W1", "password": "1", "expected_warehouse": "24"})
+    assert error and result["reason"] == "warehouse_unverified" and result["logged_in"] is True
+    assert result["page"]["title"] == "Demo receiving"
 
 
 def test_form_public_page_masks_secret_fields():
@@ -200,6 +268,7 @@ def test_submit_still_stops_when_a_plain_field_reads_back_empty(web, tmp_path):
         web.runs.get(BROWSER).future.exception(timeout=5)
         error, result = call(server, "whs_screen", {"worker": "W1"})
     assert error and result["code"] == "set_incomplete" and pressed == []
+    assert result["applied"][0]["value"] == "***"
 
 
 def _login_backend(web, monkeypatch, press_error=None, set_error=None):

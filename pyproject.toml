@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "boring-pondnt"
-version = "0.3.0"
+version = "0.3.1"
 license = "AGPL-3.0-or-later"
 license-files = ["LICENSE", "COPYING.md"]
 description = "MCP servers over loopback HTTP for Copilot in Visual Studio on a Dynamics 365 F&O dev box"
@@ -13,10 +13,10 @@ requires-python = ">=3.12"
 dependencies = [
     "mcp>=2.2,<2.3",
     "boring-sourcecache-d365>=0.2.0,<0.3",
-    "boring-outcomes>=0.8.0,<0.9",
-    "boring-registry>=0.8.0,<0.9",
-    "boring-service-kit[process]>=0.8.0,<0.9",
-    "boring-file-core>=0.8.0,<0.9",
+    "boring-outcomes>=0.8.1,<0.9",
+    "boring-registry>=0.8.1,<0.9",
+    "boring-service-kit[process]>=0.8.1,<0.9",
+    "boring-file-core>=0.8.1,<0.9",
     "pyodbc>=5.3,<6; sys_platform == 'win32'",
 ]
 

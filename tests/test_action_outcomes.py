@@ -19,7 +19,7 @@ from test_d365web_server import call
 from test_d365whsapp_client import FakeAos, client as app_client, sample
 
 
-class Page:
+class Page(BrowserPage):
     def __init__(self):
         self.events = []
 
@@ -43,7 +43,7 @@ def rig(monkeypatch, tmp_path):
     web.browser, web.dismissed, web.last_used = None, [], 0
     web.page = page = Page()
     web._ensure = lambda: page
-    web._wait_idle = lambda *a: True
+    web._wait_idle = lambda timeout=None: True
     web._after_step = lambda before, **kwargs: kwargs
     web._context = lambda: {}
     web._report_moves = lambda *a: None
@@ -157,6 +157,7 @@ def web_case(web, page, monkeypatch, case):
         web.config.backend = "model"
         state = {"scope": "form"}
         def js(op, *args):
+            if op == "lookupOwner": return True
             if op == "scope": return {"scope": state["scope"]}
             if op == "model:openLookup":
                 state["scope"] = "lookup"
@@ -168,7 +169,7 @@ def web_case(web, page, monkeypatch, case):
         web._js = js
         return lambda: web._op_lookup("X", 0, "missing")
     if case == "lookup_typed_missing":
-        route({"scope": {"scope": "lookup"}, "row": {"error": "not_found"},
+        route({"scope": {"scope": "lookup"}, "lookupOwner": True, "row": {"error": "not_found"},
                "listOpen": True, "locate": {"value": "filter text"}})
         web._wait_list = lambda *a: True
         return lambda: web._op_lookup("X", 0, "missing")
@@ -189,7 +190,7 @@ def web_case(web, page, monkeypatch, case):
                    "filteroption": {"error": "not_found", "columns": []}})
             # No time loop in the fixture; one observed answer ends it.
             web._js = (lambda js: lambda op, *a: {"error": "not_found", "columns": ["other"]}
-                       if op == "filteroption" else js(op, *a))(web._js)
+                       if op == "filteroption" else True if op == "quickfilter" and a == ("focused",) else js(op, *a))(web._js)
         return lambda: web._op_filter("typed", "missing")
     if case in {"scan_grid_missing", "grid_missing"}:
         route({"grid": {"error": "not_found"}})

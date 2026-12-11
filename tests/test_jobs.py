@@ -84,7 +84,7 @@ def test_refusals(jobs):
     job = jobs.start("true")
     for call in (
         lambda: jobs.wait([], 1),
-        lambda: jobs.wait([job["job_id"]], 61),
+        lambda: jobs.wait([job["job_id"]], 104),
         lambda: jobs.output(job["job_id"], stream="both"),
         lambda: jobs.output(job["job_id"], tail_lines=5, start_line=1),
         lambda: jobs.output(job["job_id"], tail_lines=0),
@@ -108,3 +108,21 @@ def test_a_job_whose_output_passes_the_cap_is_stopped(tmp_path, monkeypatch):
         assert result["settled"] and "output passed" in (status.get("error") or "")
     finally:
         manager.shutdown()
+
+
+def test_any_wakes_on_a_later_lane_and_preserves_others(jobs, tmp_path):
+    import threading
+    gate = tmp_path / "release"
+    first = jobs.start("sleep 30")["job_id"]
+    second = jobs.start(f"while [ ! -f '{gate}' ]; do sleep .02; done")["job_id"]
+    timer = threading.Timer(.1, gate.touch)
+    timer.start()
+    try:
+        result = jobs.wait([first, second, second], 3, "any")
+    finally:
+        timer.join()
+    assert result["finished"] == [second] and not result["wait_expired"]
+    assert not result["settled"] and result["jobs"][0]["state"] == "running"
+    assert jobs.wait([first, second], 0, "any")["finished"] == [second]
+    mixed = jobs.wait([first, "unknown"], 0, "any")
+    assert not mixed["wait_expired"] and not mixed["finished"] and not mixed["settled"]

@@ -29,10 +29,10 @@ Start with [Observation and ownership](#observation-and-ownership), then
 |---|---|---|---|
 | `d365_run` | any d365fo.tools command or short script, in the warm session (`& { ... } \| Out-String -Width 220`) | act | the console text with host output, labelled credentials masked before it is cut (`max_chars`, default 20,000); foreground `timeout` 1-600 s (the Pond's bound behind a Pond), default the smaller of 60 s and that bound; `background=true`: a job (`d365_job`), ignoring foreground `timeout` |
 | `d365_build` | `Invoke-D365ModuleBuild -Module` (`-IncludeReports`) | job | job id, log folder |
-| `d365_results` | the diagnostics files of xppc (`Dynamics.AX.<Module>.xppc.xml`) and xppbp (`...xppbp.xml`) -- one format, what Visual Studio reads (`Get-D365CompilerResult` only counts, the analyzer writes Excel) | read | `kind` compile or best_practice (per module): totals by severity, then errors (and warnings) as rows: severity, type, element type, path, line, column, message, item -- bounded; `kind` sync: SyncEngine's own logs as mode, steps with times, total, errors as rows (SyncEngine runs with ContinueOnError: exit 0 can hide errors) |
+| `d365_results` | compiler and best-practice XML, or the shared sync log | read | pass a build or best-practice `job_id` for that job's file and bounded rows; omit it to read the latest compatible file by module and kind; `kind=sync` returns the last SyncEngine log |
 | `d365_db_sync` | `Invoke-D365DbSyncModule -Module` or `Invoke-D365DbSync` (full), `-LogPath` into our state folder | job | job id; refused while a sync runs; results through `d365_results kind=sync` |
-| `d365_best_practice` | `Invoke-D365BestPractice -Module -Model -LogPath` | job | job id; results through `d365_results kind=best_practice` |
-| `d365_job` | the service's own jobs | read (reader); `stop` needs writer (write annotation) | state, exit code, duration, last lines of output; `wait_seconds` 0–60 observes the same job; `stop=true` requests termination |
+| `d365_best_practice` | `Invoke-D365BestPractice -Module -Model -LogPath` | job | job id; pass it to `d365_results` |
+| `d365_job` | the service's own jobs | read (reader); `stop` needs writer (write annotation) | state, exit code, duration, last lines of output; `wait_seconds` 0–103 (clamped to the remaining call budget) observes the same job; `stop=true` requests termination |
 | `d365_logs` | fixed AxDB reads and classic Windows logs | read | severity totals and recent rows, optionally grouped by repeat |
 | `d365_sql` | pyodbc, Windows authentication (not d365fo.tools: `Invoke-D365SqlScript` returns no rows) | act | per batch (`GO`): result sets as columns and rows (bounded), rows changed, messages; errors and timeouts as failures naming the batch; `atomic` = one transaction |
 
@@ -183,15 +183,30 @@ A build, sync or service restart can compete with work already owned by Visual
 Studio. Establish the current owner before starting another operation; two
 ways to invoke a tool do not create two independent development environments.
 
-These tools do not authorize managing Visual Studio-owned work outside VS.
-The handbook's [VS workflow](../handbook/visualstudio.md) owns that boundary; standalone
-operations need their own agreed scope and must not compete with IDE work.
+Before editing model files, check whether Visual Studio is running with
+the model's solution open. In that case use the
+[VS workflow](../handbook/visualstudio.md) so VS keeps its buffers, project
+membership and designer state in sync. Use the D365 service and pondNT file
+tools for a model developed without VS. Coordinate builds and syncs in both
+workflows.
 
 A stopped IIS service does not establish application unavailability: Visual
 Studio may host IIS Express. Confirm the hosting owner before service changes.
 
-For compile/BP results, `d365_results` compares compatible files from its own
-log directory and the installed package's diagnostics (which may come from VS).
+For build and best-practice jobs, pass the returned `job_id` to
+`d365_results`. It derives the module and kind from the job. If supplied,
+they must match. It reports unsettled jobs as partial and reads only the
+job's own diagnostic directory once settlement is confirmed. Check its
+job state, exit code and timeout alongside the XML. If cleanup could not
+be confirmed or the job has no XML, inspect the status and console log
+tail through `d365_job`. A build/BP dry run shows `JOB_ID` where the
+actual ID will go in the log path. Unknown IDs, sync or run jobs, and a
+mismatched kind or module are refused. The job's managed directory includes
+its XML and console log and follows the existing seven-day retention for
+confirmed jobs. The ID is usable in the server session that issued it.
+
+Without a job ID, `d365_results` still compares compatible files from its own
+log directories and the installed package's diagnostics (which may come from VS).
 It returns the latest modification time across those locations, the chosen
 `file`, `written` time and `log_source` (`pondnt` or `package`).
 This is not a source-revision or job receipt. Match the path, time and scope
@@ -215,6 +230,14 @@ A missing diagnostic file does not require a new build.
   are refused `locked` while it loads; elapsed time alone is not a
   readiness signal. `d365_run` and package discovery share that session,
   one call at a time. SQL and xref have separate connections.
+- **Box builds:** call `d365_job` without an ID to list jobs and see
+  `installed_builds`. It names the configured InstallationRecords source
+  and reports raw build numbers from the ApplicationSuite and
+  ApplicationPlatform record directories. During service startup it
+  reports the builds as unavailable until PowerShell is ready. The result
+  distinguishes missing, unreadable, unrecognized and ambiguous records.
+  It leaves the release-name mapping to
+  Microsoft's documentation in the [D365 handbook](../handbook/d365.md).
 - **Environment commands:** use `Get-D365Environment` or `Get-D365Model` through
   `d365_run`. Environment start/stop/restart also runs there, with
   `background=true` for a long operation. The former `d365_status`,

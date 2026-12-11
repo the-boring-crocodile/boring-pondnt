@@ -13,16 +13,19 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from functools import wraps
 from pathlib import Path
-from typing import Annotated, Any
+from uuid import uuid4
+from typing import Annotated, Any, Literal
 from pydantic import Field
 
 from mcp.server.mcpserver import MCPServer
 
 from . import __version__
-from .d365web_client import MENU_ITEM, MENU_KINDS, SCENARIO_STEPS_MAX, STEP_ARGS, Config, D365WebError, StillRunning, WebClient
+from .d365web_client import CLASS_NAME, MENU_ITEM, MENU_KINDS, SCENARIO_STEPS_MAX, STEP_ARGS, Config, D365WebError, StillRunning, WebClient
+from .d365web_activity import CallContext, D365WebCallLog, Mode
 from .tool_schema import AnyMap, NameValuePairs
-from boring_service_kit.access import permitted
+from boring_service_kit.access import permitted, require
 from boring_service_kit.calllog import CallLog
 from boring_service_kit.http import ServiceConfig, add_config_argument
 from boring_service_kit.outcomes import Failed, Outcome, Refused
@@ -38,7 +41,8 @@ INSTRUCTIONS = (
     "values; labels also work; 'Name[2]' or nth picks the third match top to bottom (grid rows). Hidden "
     "buttons sit in collapsed action tabs: press the tab first. A step that outlasts the call answers "
     "status=running: call web_wait; until web_wait has returned its result, every other call is refused "
-    "as busy, even after the step finished. Steps change real data in the connected D365."
+    "as busy, even after the step finished. Scenario receipts can be read while the run is open. "
+    "Steps change real data in the connected D365."
 )
 BUDGET_MARGIN = 3.0
 
@@ -64,10 +68,14 @@ def create_server(client: WebClient, state_dir: Path | None = None, log_calls: b
     mcp = MCPServer("boring-pondnt-d365web", instructions=INSTRUCTIONS, version=__version__,
                     token_verifier=token_verifier, auth=auth, auth_server_provider=auth_server_provider)
     attach_heartbeat(mcp, on_discover)
-    log = CallLog(state / CALL_LOG if log_calls else None)
+    log = D365WebCallLog(state / CALL_LOG) if log_calls else CallLog(None)
+    client.action_log = log if isinstance(log, D365WebCallLog) else None
+
+    roles: dict[str, str] = {}
 
     def tool(annotations: Any, role: str) -> Any:
         def register(fn: Any) -> Any:
+            roles[fn.__name__] = role
             def safe(*args: Any, **kwargs: Any) -> dict[str, Any]:
                 try:
                     return fn(*args, **kwargs)
@@ -77,42 +85,57 @@ def create_server(client: WebClient, state_dir: Path | None = None, log_calls: b
                     raise _outcome(error) from None
             safe.__name__, safe.__doc__, safe.__wrapped__ = fn.__name__, fn.__doc__, fn  # type: ignore[attr-defined]
             guarded = permitted(safe, role) if enforce_access else safe
-            mcp.tool(annotations=annotations)(as_mcp_tool(guarded, log))
+            wrapped = as_mcp_tool(guarded, log)
+            if isinstance(log, D365WebCallLog):
+                @wraps(wrapped)
+                def logged(*args: Any, **kwargs: Any) -> Any:
+                    token = log.request.set(CallContext(call_id=uuid4().hex))
+                    try:
+                        return wrapped(*args, **kwargs)
+                    finally:
+                        log.request.reset(token)
+                registered = logged
+            else:
+                registered = wrapped
+            mcp.tool(annotations=annotations)(registered)
             return fn
         return register
 
     @tool(RUNS, "writer")
     def web_open(
         menu_item: Annotated[str, Field(
-            description=(
-                "Technical menu item name, such as PurchTableListPage. A display:, action: or "
-                "output: prefix also works without kind."
-            ),
+            description="Technical menu item name. Accepts display:, action: or output: prefixes.",
             json_schema_extra={"pattern": MENU_ITEM.pattern},
         )],
         company: Annotated[str | None, Field(
-            description=(
-                "Legal entity code, 1–8 letters or digits. Empty or omitted uses the configured "
-                "company or the signed-in user's default."
-            ),
+            description="Legal entity, 1–8 letters or digits. Uses your default when omitted.",
         )] = None,
         kind: Annotated[str | None, Field(
-            description="Menu item kind. Omit when supplying a prefix on menu_item.",
+            description="Menu kind if omitted from menu_item.",
             json_schema_extra={"enum": (*MENU_KINDS, None)},
         )] = None,
+        class_name: Annotated[str | None, Field(
+            description="X++ class for SysClassRunner only.",
+            json_schema_extra={"pattern": CLASS_NAME.pattern},
+        )] = None,
     ) -> dict[str, Any]:
-        """Open or run a D365 menu item in the browser. Use web_wait if it returns running."""
+        """Open or run a D365 menu item in the browser."""
+        if class_name is not None:
+            return client.open(menu_item, company, kind, class_name=class_name)
         return client.open(menu_item, company, kind)
 
     @tool(READ_ONLY, "reader")
     def web_state(
-        full: Annotated[bool, Field(description="Include labels and other controls.")] = False,
+        full: Annotated[bool, Field(description="Add control metadata.")] = False,
         max_rows: Annotated[int, Field(
-            description="Rows per grid. Values below 1 or above 200 are capped to that range.",
+            description="Rows per grid, clamped to 1–200.",
         )] = 20,
+        format: Annotated[Literal["stable", "legacy"], Field(
+            description="Use legacy for the old full-state arrays.",
+        )] = "stable",
     ) -> dict[str, Any]:
-        """Read the foremost form, dialog or lookup. Use web_wait if a previous call is still running."""
-        return client.state(full, max(1, min(max_rows, 200)))
+        """Read the foremost form, dialog or lookup."""
+        return client.state(full, max(1, min(max_rows, 200)), format=format)
 
     @tool(RUNS, "writer")
     def web_set(
@@ -123,7 +146,7 @@ def create_server(client: WebClient, state_dir: Path | None = None, log_calls: b
             ),
         )],
     ) -> dict[str, Any]:
-        """Enter fields in order. Stops at the first new error or warning. Use web_wait if it returns running."""
+        """Set fields in order until a new error or warning."""
         return client.set(values)
 
     @tool(RUNS, "writer")
@@ -133,9 +156,27 @@ def create_server(client: WebClient, state_dir: Path | None = None, log_calls: b
             description="Zero-based occurrence when more than one control matches.",
             json_schema_extra={"minimum": 0},
         )] = 0,
+        verify_save: Annotated[AnyMap | None, Field(
+            description='Grid {"grid":"G","match":{"K":"1"}}. Details {"match":{"K":"1"},"fields":["F"]}.',
+        )] = None,
+        allow_unverified: Annotated[bool, Field(
+            description="Continue with unverified Save.",
+        )] = False,
     ) -> dict[str, Any]:
-        """Click an enabled button, tab or link. Use web_wait if it returns running."""
-        return client.press(name, nth)
+        """Click an enabled button, tab or link."""
+        if allow_unverified:
+            return client.press(name, nth, verify_save, allow_unverified=True)
+        return client.press(name, nth, verify_save) if verify_save is not None else client.press(name, nth)
+
+    @tool(RUNS, "writer")
+    def web_focus(
+        field: Annotated[str | None, Field(description="Field name or label. Use Name[n] for an explicit occurrence.")] = None,
+        grid: Annotated[str | None, Field(description="Grid name, required with column.")] = None,
+        row: Annotated[int, Field(ge=0, description="Zero-based visible grid row. Defaults to the first row.")] = 0,
+        column: Annotated[str | None, Field(description="Grid column name or exact visible header.")] = None,
+    ) -> dict[str, Any]:
+        """Focus a field or a named grid cell and verify its editable input. Does not type or save."""
+        return client.focus(field, grid, row, column)
 
     @tool(RUNS, "writer")
     def web_lookup(
@@ -149,7 +190,7 @@ def create_server(client: WebClient, state_dir: Path | None = None, log_calls: b
             json_schema_extra={"minimum": 0},
         )] = None,
     ) -> dict[str, Any]:
-        """Open a field lookup or select a value. Use web_wait if it returns running."""
+        """Open a field lookup or select a value."""
         return client.lookup(field, pick, nth)
 
     @tool(RUNS, "writer")
@@ -166,19 +207,20 @@ def create_server(client: WebClient, state_dir: Path | None = None, log_calls: b
             ),
         )] = None,
     ) -> dict[str, Any]:
-        """Select a grid row by clicking a non-link cell. Use web_wait if it returns running."""
+        """Select a grid row. Check selection_verified before acting on the record."""
         return client.select_row(grid, row, match)
 
     @tool(RUNS, "writer")
     def web_tree(
         path: Annotated[list[str], Field(
-            description="Node labels from the root down, as web_state's trees show them, e.g. [\"Bank\", \"Cheques\"].",
+            description="Node labels from root to leaf.",
             json_schema_extra={"minItems": 1, "maxItems": 20},
         )],
-        tree: Annotated[str, Field(description="Tree name from web_state. Empty: the only visible tree.")] = "",
+        tree: Annotated[str, Field(description="Tree name. Omit for the only tree.")] = "",
+        checked: Annotated[bool | None, Field(description="Set the node checkbox.")] = None,
     ) -> dict[str, Any]:
-        """Select a tree node, expanding its parents. Never checks node checkboxes. Use web_wait if it returns running."""
-        return client.tree(path, tree)
+        """Select or check a tree node after opening its parents."""
+        return client.tree(path, tree) if checked is None else client.tree(path, tree, checked=checked)
 
     @tool(RUNS, "writer")
     def web_filter(
@@ -187,7 +229,7 @@ def create_server(client: WebClient, state_dir: Path | None = None, log_calls: b
             description="Column name or header label. Omit for the first available column.",
         )] = None,
     ) -> dict[str, Any]:
-        """Apply a list page's quick filter. Use web_wait if it returns running."""
+        """Apply a list page's quick filter."""
         return client.filter(value, column)
 
     @tool(READ_ONLY, "reader")
@@ -211,7 +253,7 @@ def create_server(client: WebClient, state_dir: Path | None = None, log_calls: b
     def web_key(
         keys: Annotated[str, Field(description="Space-separated chords such as Alt+N, Ctrl+S or Tab Tab Enter.")],
     ) -> dict[str, Any]:
-        """Send key chords to the focused control. Use web_wait if it returns running."""
+        """Send key chords to the focused control."""
         return client.key(keys)
 
     @tool(RUNS, "writer")
@@ -231,11 +273,9 @@ def create_server(client: WebClient, state_dir: Path | None = None, log_calls: b
     def web_run_scenario(
         steps: Annotated[list[dict[str, Any]], Field(
             description=(
-                "Each step takes op and that tool's arguments. Optional note, expect (scope, form, "
-                "caption, fields, editable, message, no_errors, enabled, disabled or grid), and "
-                "save (variable mapped to caption, field:NAME, message, grid:COLUMN or {from, "
-                "regex, row, grid}). grid:COLUMN uses the first grid containing that column. "
-                "Set grid to select a specific grid."
+                "Use op and its tool arguments. Optional note, expect (scope, form, caption, fields, "
+                "editable, message, no_errors, enabled, disabled, grid) and save (variable to caption, "
+                "field:NAME, message, grid:COLUMN or {from, regex, row, grid})."
             ),
             json_schema_extra={
                 "minItems": 1,
@@ -251,8 +291,13 @@ def create_server(client: WebClient, state_dir: Path | None = None, log_calls: b
         )] = True,
         full_final: Annotated[bool, Field(description="Include the full final page instead of its summary.")] = False,
     ) -> dict[str, Any]:
-        """Run browser steps in order. When running, collect with web_wait before starting another browser action."""
+        """Run browser steps in order."""
         return client.run_scenario(steps, variables, stop_on_mismatch, full_final)
+
+    @tool(READ_ONLY, "writer")
+    def web_scenario_receipt(run_id: str | None = None) -> dict[str, Any]:
+        """Read an active or latest web scenario receipt without collecting it."""
+        return client.scenario_receipt(run_id)
 
     @tool(READ_ONLY, "reader")
     def web_wait(
@@ -265,12 +310,26 @@ def create_server(client: WebClient, state_dir: Path | None = None, log_calls: b
             seconds = max(0.0, seconds)
             if client.budget:
                 seconds = min(seconds, client.budget)
+        if enforce_access:
+            return client.wait(seconds, authorize=lambda label: require(roles.get(label, "writer")))
         return client.wait(seconds)
 
     @tool(READ_ONLY, "reader")
-    def web_screenshot() -> dict[str, Any]:
-        """Save a PNG screenshot on the server machine. Read the returned path with file_read_bytes."""
-        return client.screenshot()
+    def web_screenshot(inline: bool = False, include_overlay: bool | None = None) -> dict[str, Any]:
+        """PNG path, or inline=true for base64 PNG. The action overlay is hidden by default."""
+        if include_overlay is not None:
+            return client.screenshot(inline=inline, include_overlay=include_overlay)
+        return client.screenshot(inline=True) if inline else client.screenshot()
+
+    @tool(RUNS, "writer")
+    def web_label(
+        text: Annotated[str, Field(max_length=160)],
+        ttl_seconds: Annotated[int, Field(ge=1, le=86400)] = 1800,
+        label_id: Annotated[str | None, Field(pattern=r"^[a-f0-9]{32}$")] = None,
+        show_actions: Mode | None = None,
+    ) -> dict[str, Any]:
+        """Label this lane for a bounded job. Clear with empty text and the job's returned label_id."""
+        return client.label_lane(text, ttl_seconds, label_id=label_id, show_actions=show_actions)
 
     @tool(RUNS, "writer")
     def web_close() -> dict[str, Any]:

@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import xml.etree.ElementTree as ET
 
 import pytest
 
 from boring_pondnt.d365_entra import Response
 from boring_pondnt.d365whsapp_client import WhsClient
+from boring_pondnt.d365whsapp_protocol import parse_page
 from boring_pondnt.d365whsapp_server import create_server
-from test_d365whsapp_client import CONFIG, FakeAos, sample
+from test_d365whsapp_client import CONFIG, FakeAos, match_expectation, sample
 
 
 def call(server, name, args=None):
@@ -35,7 +37,8 @@ def test_tools_published(tmp_path):
     listed = json.dumps([t.model_dump(by_alias=True, exclude_none=True) for t in tools],
                         ensure_ascii=False, separators=(",", ":"))
     assert len(listed) <= 4_979  # 3,979 + 1,000
-    assert names == {"whs_login", "whs_screen", "whs_submit", "whs_logoff", "whs_run_scenario", "whs_wait", "whs_log"}
+    assert names == {"whs_login", "whs_screen", "whs_submit", "whs_logoff", "whs_run_scenario",
+                     "whs_wait", "whs_log", "whs_scenario_receipt"}
 
 
 def test_login_submit_screen(tmp_path):
@@ -48,6 +51,38 @@ def test_login_submit_screen(tmp_path):
     assert not error and screen == page
     log = (tmp_path / "calls-d365whsapp.jsonl").read_text()
     assert '"1"' not in log and "password" not in log  # argument text is never logged
+
+
+@pytest.mark.parametrize("expected", [" 24 ", "99", " "])
+def test_native_login_checks_reported_warehouse(tmp_path, expected):
+    fake = FakeAos("login.xml", "menu-main.xml")
+    server = server_for(fake, tmp_path)
+    who = {"worker": "WHSAPP01"}
+    error, out = call(server, "whs_login", {**who, "password": "1", "expected_warehouse": expected})
+    if not expected.strip():
+        assert error and out["code"] == "invalid_request" and not fake.requests
+    elif expected.strip() == "24":
+        assert not error and out["warehouse"] == "24" and out["warehouse_verified"] is True
+        assert len(fake.requests) == 2
+    else:
+        assert error and out["code"] == "conflict" and out["reason"] == "warehouse_mismatch"
+        assert out["actual_warehouse"] == "24" and out["expected_warehouse"] == "99"
+        assert out["logged_in"] is True and out["warehouse_verified"] is False
+        error, current = call(server, "whs_screen", who)
+        assert not error and current["warehouse"] == "24"
+        assert len(fake.requests) == 2
+
+
+def test_native_login_without_reported_warehouse_fails_the_check(tmp_path):
+    current = parse_page(sample("menu-main.xml")).root
+    warehouse = current.find("Warehouse")
+    assert warehouse is not None
+    current.remove(warehouse)
+    fake = FakeAos("login.xml", (200, json.dumps(ET.tostring(current, encoding="unicode"))))
+    server = server_for(fake, tmp_path)
+    error, out = call(server, "whs_login", {"worker": "WHSAPP01", "password": "1", "expected_warehouse": "24"})
+    assert error and out["reason"] == "warehouse_unverified" and out["logged_in"] is True
+    assert len(fake.requests) == 2
 
 
 def test_unusable_token_reply_maps_to_d365whsapp_failure(tmp_path):
@@ -92,6 +127,77 @@ def test_scenario_with_expectations(tmp_path):
     assert [s.get("mismatch") is None for s in run["steps"]] == [True, True, False]  # stopped at step 3
     assert run["steps"][2]["message"]["kind"] == "error"
     assert run["final"]["step"]["id"] == "PONum"
+
+
+def test_secret_field_expectations_use_internal_values(tmp_path):
+    page = parse_page(sample("poreceive-confirm.xml"))
+    ET.SubElement(page.root.find("Controls"), "Control", name="SessionToken", controlType="text",
+                  enabled="1", data="fixture-server-value", selected="fixture-selected-value")
+    fixture = ET.tostring(page.root, encoding="unicode")
+    server = server_for(FakeAos("login.xml", (200, json.dumps(fixture))), tmp_path)
+    who = {"worker": "WHSAPP01"}
+    assert not call(server, "whs_login", {**who, "password": "1"})[0]
+
+    error, run = call(server, "whs_run_scenario", {**who, "steps": [
+        {"values": {"SessionToken": "fixture-staged-value"},
+         "expect": {"fields": {"SessionToken": "fixture-staged-value"}}},
+        {"expect": {"fields": {"SessionToken": "fixture-different-value"}}},
+    ]})
+    assert not error and not run["ok"]
+    assert "mismatch" not in run["steps"][0]
+    assert run["steps"][1]["mismatch"] == ["field SessionToken: value differs (redacted)"]
+    assert run["final"]["staged_values"] == {"SessionToken": "***"}
+    error, outcome = call(server, "whs_submit", {**who, "press": "MissingButton"})
+    assert error
+    field = next(c for c in outcome["page"]["controls"] if c["name"] == "SessionToken")
+    assert field["data"] == field["selected"] == "***"
+    error, log = call(server, "whs_log", who)
+    assert not error
+    for value in ("server", "selected", "staged", "different"):
+        assert f"fixture-{value}-value" not in json.dumps([run, outcome, log])
+
+
+def test_native_staged_choices_are_local_until_pressed(tmp_path):
+    page = parse_page(sample("poreceive-confirm.xml"))
+    uom = page.root.find("./Controls/Control[@name='UOM']")
+    assert uom is not None
+    uom.set("data", "pcs||box")
+    uom.set("selected", "pcs")
+    fixture = ET.tostring(page.root, encoding="unicode")
+    fake = FakeAos("login.xml", (200, json.dumps(fixture)), (200, json.dumps(fixture)))
+    server = server_for(fake, tmp_path)
+    who = {"worker": "WHSAPP01"}
+    assert not call(server, "whs_login", {**who, "password": "1"})[0]
+
+    error, before = call(server, "whs_submit", {**who, "values": {"Qty": "3"}})
+    assert not error and before["staged_values"] == {"Qty": "3"}
+    error, refusal = call(server, "whs_submit", {**who, "values": {"UOM": "bo"}})
+    assert error and refusal["code"] == "not_found"
+    error, run = call(server, "whs_run_scenario", {**who, "steps": [
+        {"values": {"UOM": "box"}, "expect": {"fields": {"UOM": "box", "Qty": "3"}}},
+    ]})
+    assert not error and run["ok"] and set(run["steps"][0]["staged_fields"]) == {"UOM", "Qty"}
+    assert len(fake.requests) == 2
+    error, receipt = call(server, "whs_scenario_receipt", who)
+    assert not error and receipt["steps"][0]["effect"] == "none"
+
+    error, current = call(server, "whs_screen", who)
+    assert not error and current["staged_values"] == {"Qty": "3", "UOM": "box"}
+    uom = next(c for c in current["controls"] if c["name"] == "UOM")
+    assert uom["data"] == "pcs||box" and uom["selected"] == "pcs"
+
+    error, next_page = call(server, "whs_submit", {**who, "press": "OK", "values": {"Qty": "4"}})
+    assert not error and "staged_values" not in next_page and len(fake.requests) == 3
+    choices = {"UOM": {"requested": "box", "selected": "pcs", "state": "different"}}
+    assert next_page["choice_readback"] == choices
+    error, reread = call(server, "whs_screen", who)
+    assert not error and reread["choice_readback"] == choices
+    error, draft = call(server, "whs_submit", {**who, "values": {"UOM": "pcs"}})
+    assert not error and "choice_readback" not in draft and draft["staged_values"] == {"UOM": "pcs"}
+    request = parse_page(fake.requests[-1]["_xml"])
+    assert request.control("Qty").data == "4" and request.control("OK").data == "1"
+    assert request.control("UOM").data == "box" and request.control("UOM").selected == "pcs"
+    assert match_expectation(parse_page(fixture), {"fields": {"UOM": "pcs"}}) == []
 
 
 def test_scenario_refuses_bad_steps_before_running(tmp_path):
@@ -147,8 +253,32 @@ def test_long_scenario_answers_running_and_is_collected(tmp_path):
         if result.get("status") != "running":
             break
     assert not error and result["ok"] is True and len(result["steps"]) == 3 and result["steps"][0]["note"] == "n1"
-    error, outcome = call(server, "whs_wait", {"worker": "WHSAPP01"})
-    assert error and outcome["code"] == "no_run"  # collected once
+    assert result["run_id"] == run["run_id"]
+    error, receipt = call(server, "whs_scenario_receipt", {"worker": "whsapp01", "run_id": run["run_id"]})
+    assert not error and receipt["ok"] is True and receipt["steps_done"] == 3 and receipt["run_state"] == "completed"
+    assert "n1" not in json.dumps(receipt["steps"])
+    assert call(server, "whs_scenario_receipt", {"worker": "WHSAPP01"}) == (False, receipt)
+    error, isolated = call(server, "whs_scenario_receipt", {"worker": "WHSAPP02", "run_id": run["run_id"]})
+    assert error and isolated["code"] == "not_found"
+    assert call(server, "whs_wait", {"worker": "WHSAPP01"}) == (False, receipt)
+
+
+@pytest.mark.parametrize("vendor_cause, live_code, receipt_code", [
+    ("ERROR_SESSION_BUSY", "step_running", "step_running"),
+    ("ERROR_OTHER_FIXTURE", "ERROR_OTHER_FIXTURE", "upstream_error"),
+])
+def test_scenario_receipt_keeps_safe_step_causes(tmp_path, vendor_cause, live_code, receipt_code):
+    fake = FakeAos("login.xml", "menu-main.xml", (500, f"Fixture error {vendor_cause}"))
+    server = server_for(fake, tmp_path)
+    who = {"worker": "WHSAPP01"}
+    assert not call(server, "whs_login", {**who, "password": "1"})[0]
+
+    error, run = call(server, "whs_run_scenario", {**who, "steps": [{"press": "Inbound"}]})
+    assert not error and not run["ok"] and run["steps"][0]["error"] == live_code
+    error, receipt = call(server, "whs_wait", who)
+    assert not error and receipt["run_id"] == run["run_id"]
+    assert receipt["steps"] == [{"step": 1, "op": "submit", "effect": "unknown", "error": receipt_code}]
+    assert vendor_cause not in json.dumps(receipt)
 
 
 def test_short_scenario_answers_directly(tmp_path):
@@ -157,7 +287,11 @@ def test_short_scenario_answers_directly(tmp_path):
     call(server, "whs_login", {"worker": "WHSAPP01", "password": "1"})
     error, run = call(server, "whs_run_scenario", {"worker": "WHSAPP01", "steps": [{"press": "Inbound"}]})
     assert not error and run["ok"] is True and "status" not in run
-    error, outcome = call(server, "whs_wait", {"worker": "WHSAPP01"})
+    error, recovered = call(server, "whs_scenario_receipt", {"worker": "whsapp01"})
+    assert not error and recovered["run_id"] == run["run_id"] and recovered["steps_done"] == 1
+    assert len(fake.requests) == 3  # login token, login, one submitted step
+    assert call(server, "whs_wait", {"worker": "WHSAPP01"}) == (False, recovered)
+    error, outcome = call(server, "whs_wait", {"worker": "WHSAPP02"})
     assert error and outcome["code"] == "no_run"
 
 
