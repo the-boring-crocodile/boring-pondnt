@@ -6,6 +6,26 @@ only to fully trusted callers. Even read access can expose credentials.
 The Windows launcher and its private state are separate from regular
 pondNT setup and Visual Studio.
 
+## Choosing a connection for a remote lab
+
+The SSH procedure below uses a restricted account, host-side listening ports and
+a Windows source address. For a VM that can move or receive a new DHCP address,
+a Tender device line can carry several local services over one outbound WSS
+connection to Ferry. Give each VM its own device credential. Configure the
+Pond callers and roles on each Ferry front end.
+
+All five pondNT servers use authenticated HTTP. For a Tender line, bind each
+server to loopback in keys mode and give Tender a private per-backend headers
+file. The Tender bundled since pondNT 0.3.1 accepts `headers_file` beside
+`url`. Keep that UTF-8 JSON file in the task user’s private profile folder.
+Restart Tender after rotating a backend key. For logon registration,
+permissions and the standalone installation, use the
+[Tender Windows guide](https://github.com/the-boring-crocodile/boring-services/blob/mcp-tender-v0.1.0/mcp-tender/README.md#run-and-check).
+The standalone ZIP includes the registration script. pondNT bundles the
+wheel for deployments that supply their own launcher and task.
+A local Copilot gateway
+is optional and plays no part in this connection.
+
 ## First setup of this tunnel
 
 Use the Windows account that will run the tunnel. Create a private

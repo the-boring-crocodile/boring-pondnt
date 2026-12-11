@@ -194,7 +194,7 @@ def enable_site_packages(python_dir: Path) -> None:
     pth.write_text("\r\n".join(lines) + "\r\n")
 
 
-LOCAL_PACKAGES = ("boring-pondnt", "boring-sourcecache-d365", "boring-knowledge", "boring-canvas", "boring-mcp-ferry")
+LOCAL_PACKAGES = ("boring-pondnt", "boring-sourcecache-d365", "boring-knowledge", "boring-canvas", "boring-mcp-ferry", "boring-mcp-tender")
 
 
 def common_packages(with_tests: bool) -> tuple[str, ...]:
@@ -318,6 +318,7 @@ def build(with_tests: bool, out: Path, services_root: Path, common_wheels: Path,
                                    ("boring-sourcecache-d365", services_root, "sourcecache-d365"),
                                    ("boring-knowledge", services_root, "knowledge"),
                                    ("boring-canvas", services_root, "canvas"),
+                                   ("boring-mcp-tender", services_root, "mcp-tender"),
                                    ("boring-mcp-ferry", services_root, "mcp-ferry")):  # the optional gateway (D41)
             source = develop.package(root, Path(scratch) / package, sub)
             # A fixed SOURCE_DATE_EPOCH, like Common's build: the wheels then depend on their
@@ -328,7 +329,7 @@ def build(with_tests: bool, out: Path, services_root: Path, common_wheels: Path,
     (wheel,) = wheel_dir.glob("boring_pondnt-*.whl")
     (registry,) = wheel_dir.glob("boring_registry-*.whl")
     (kit,) = wheel_dir.glob("boring_service_kit-*.whl")
-    # The committed locks (scripts/lock.py) pin everything but the five packages
+    # The committed locks (scripts/lock.py) pin everything but the six packages
     # built above; those join with the hashes of the wheels just built. uv
     # evaluates the universal lock's markers for the Windows target.
     lock = stage / "requirements.txt"

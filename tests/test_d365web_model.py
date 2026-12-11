@@ -4,6 +4,7 @@ These tests drive WebClient._op_set/_op_press with a fake page route (_js) and a
 input events, so they show which backend acted and that no input event follows a model action.
 Live behaviour against D365 is checked on a dev box."""
 import time
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -41,7 +42,7 @@ def client(monkeypatch, model_answer, role="Input", value="", check=False, backe
 
     monkeypatch.setattr(web, "_ensure", lambda: page)
     monkeypatch.setattr(web, "_locate", lambda *a: dict(found))
-    monkeypatch.setattr(web, "_wait_idle", lambda: True)
+    monkeypatch.setattr(web, "_wait_idle", lambda timeout=None: True)
     monkeypatch.setattr(web, "_js", js)
     monkeypatch.setattr(web, "_after_step", lambda before, **kw: kw)
     monkeypatch.setattr(time, "sleep", lambda *a: None)
@@ -53,7 +54,7 @@ def test_a_model_action_sends_no_input_events(monkeypatch):
     result = web._op_set([("Field1", "after")])
     assert page.events == []
     assert result["applied"] == [{"field": "Field1", "value": "after", "via": "model", "now": "after"}]
-    assert ("model:set", (10, 20, "Field1", "after", None)) in calls
+    assert ("model:set", (10, 20, "Field1", "after", None, False)) in calls
 
 
 @pytest.mark.parametrize("answer", [{"fallback": "no viewmodel at the control"}, None, {}, []])
@@ -76,7 +77,7 @@ def test_a_missing_combo_option_is_refused_with_the_options_and_no_input(monkeyp
 def test_a_checkbox_passes_the_wanted_state(monkeypatch):
     web, page, calls = client(monkeypatch, {"acted": "toggleValue", "type": "CheckBox"}, check=True, value="No")
     web._op_set([("Field1", "yes")])
-    assert ("model:set", (10, 20, "Field1", "yes", True)) in calls
+    assert ("model:set", (10, 20, "Field1", "yes", True, False)) in calls
     assert page.events == []
 
 
@@ -172,6 +173,44 @@ def test_load_all_pages_stops_at_the_cap_and_the_deadline():
     assert d365web_model.load_all_pages(FakeGrid(model=False).js, "Grid", lambda: None, 1000, lambda: True) is None
 
 
+@pytest.mark.parametrize("backend", ["model", "input"])
+def test_filter_uses_the_bound_field_and_label_from_its_own_grid(monkeypatch, backend):
+    web, page, calls = client(monkeypatch, {"acted": "ApplyFilter", "column": "Sales taker"}, backend=backend)
+    fallback = web._js
+
+    def js(op, *args):
+        if op == "filterBinding":
+            assert args == ("SalesTable_WorkerSalesTaker",)
+            return {"field": "SalesTable_WorkerSalesTaker_DirPerson_FK_Name", "label": "Sales taker"}
+        if op == "quickfilter":
+            return True if args == ("focused",) else {"x": 1, "y": 2}
+        if op == "filteroption":
+            assert args == ("Sales taker",)
+            return {"x": 3, "y": 4, "column": "Sales taker"}
+        return fallback(op, *args)
+
+    monkeypatch.setattr(web, "_js", js)
+    result = web._op_filter("Example", "SalesTable_WorkerSalesTaker")
+    assert result["filter"]["column"] == "Sales taker"
+    if backend == "model":
+        assert ("model:filter", ("Example", "SalesTable_WorkerSalesTaker_DirPerson_FK_Name", "")) in calls
+        assert page.events == []
+    else:
+        assert page.events[-1] == ("click", 3, 4)
+        assert not any(op.startswith("model:") for op, _ in calls)
+
+
+def test_ambiguous_filter_binding_refuses_before_input(monkeypatch):
+    web, page, calls = client(monkeypatch, {"acted": "ApplyFilter"})
+    fallback = web._js
+    binding = {"error": "ambiguous", "columns": ["Code", "Code"]}
+    monkeypatch.setattr(web, "_js", lambda op, *args: binding if op == "filterBinding" else fallback(op, *args))
+    with pytest.raises(D365WebError) as caught:
+        web._op_filter("Example", "Code")
+    assert caught.value.code == "ambiguous" and caught.value.details["columns"] == binding["columns"]
+    assert page.events == [] and not any(op.startswith("model:") for op, _ in calls)
+
+
 def test_model_quick_filter_sends_no_input(monkeypatch):
     web, page, calls = client(monkeypatch, {"acted": "ApplyFilter", "column": "Location", "field": "WMSLocation_WMSLocationId"})
     monkeypatch.setattr(web, "_after_step", lambda before, **kw: kw)
@@ -202,12 +241,17 @@ def lookup_client(monkeypatch, pick_answers, row_missing=False):
 
     def js(op, *args):
         calls.append((op, args))
+        if op == "lookupOwner":
+            return True
         if op == "scope":
             return {"scope": state["scope"]}
+        if op == "locate":
+            return {"value": state.get("value", "")}
         if op == "model:openLookup":
             state["scope"] = "lookup"
             return {"acted": "openLookup"}
         if op == "model:lookupPick":
+            state["value"] = args[0]
             return answers.pop(0)
         if op == "model:lookupCommit":
             state["scope"] = "form"
@@ -229,7 +273,7 @@ def test_model_lookup_opens_picks_and_commits_without_input(monkeypatch):
     web, page, calls = lookup_client(monkeypatch, [{"loading": True}, {"acted": "changeRow", "index": 4}])
     result = web._op_lookup("WhenItem_ItemId", 0, "A0001")
     assert page.events == []
-    assert result == {"picked": "A0001", "via": "model"}
+    assert result == {"picked": "A0001", "via": "model", "now": "A0001"}
     assert [op for op, _ in calls if op.startswith("model:")] == [
         "model:openLookup", "model:lookupPick", "model:lookupPick", "model:lookupCommit"]
 
@@ -238,7 +282,7 @@ def test_model_lookup_without_the_value_in_its_data_uses_the_input_path(monkeypa
     web, page, calls = lookup_client(monkeypatch, [{"fallback": "no row with that value in the lookup data"}])
     result = web._op_lookup("WhenItem_ItemId", 0, "Bulk location")
     assert page.events == [("click", 5, 6)]  # the input path clicks the rendered row with that text
-    assert result == {"picked": "Bulk location"}
+    assert result == {"picked": "Bulk location", "now": "Bulk location"}
 
 
 def test_model_lookup_open_only(monkeypatch):
@@ -293,6 +337,95 @@ def test_open_navigates_when_nothing_is_unsaved(monkeypatch):
     assert page.events == [("navigate", "https://example.test/?cmp=usmf&mi=CustTable")]
 
 
+@pytest.mark.parametrize("menu,kind", [("SysClassRunner", None), ("display:SysClassRunner", None),
+                                       ("sysclassrunner", "display")])
+def test_sys_class_runner_uses_one_cls_query_parameter(monkeypatch, menu, kind):
+    web, page, _ = client(monkeypatch, {"unsaved": []})
+    page.navigate = lambda url: page.events.append(("navigate", url))
+    web.open(menu, "usmf", kind, class_name="Tutorial_Apply")
+    assert len(page.events) == 1 and page.events[0][0] == "navigate"
+    assert parse_qs(urlsplit(page.events[0][1]).query) == {
+        "cmp": ["usmf"], "mi": [menu], "cls": ["Tutorial_Apply"],
+    }
+
+
+@pytest.mark.parametrize("menu,kind,name", [
+    ("CustTable", None, "Tutorial_Apply"),
+    ("SysClassRunner", "action", "Tutorial_Apply"),
+    ("output:SysClassRunner", None, "Tutorial_Apply"),
+    ("SysClassRunner", None, ""),
+    ("SysClassRunner", None, "Tutorial_Apply&cmp=demf"),
+    ("SysClassRunner", None, "Demo_Apply%26mi"),
+])
+def test_sys_class_runner_rejects_invalid_class_arguments_before_calling_the_browser(monkeypatch, menu, kind, name):
+    web, page, _ = client(monkeypatch, {"unsaved": []})
+    monkeypatch.setattr(web, "_ensure", lambda: pytest.fail("invalid class argument touched the browser"))
+    with pytest.raises(D365WebError) as direct:
+        web.open(menu, "usmf", kind, class_name=name)
+    assert direct.value.code == "invalid_request" and direct.value.status == "refused"
+    with pytest.raises(D365WebError) as scenario:
+        web.run_scenario([{"op": "press", "name": "Confirm"},
+                          {"op": "open", "menu_item": menu, "kind": kind, "class_name": name}])
+    assert scenario.value.code == "invalid_request" and "step 2" in scenario.value.message
+    assert page.events == []
+
+
+def test_scenario_refuses_unresolved_class_runner_menu_after_an_acting_step():
+    from boring_pondnt.d365web_client import check_steps
+
+    steps = [{"op": "press", "name": "Save", "save": {"menu": "field:Menu"}},
+             {"op": "open", "menu_item": "${menu}", "class_name": "Tutorial_Apply"}]
+    with pytest.raises(D365WebError, match="step 2: .*requires a known SysClassRunner"):
+        check_steps(steps)
+    check_steps([{"op": "press", "name": "Save"}, steps[1]], {"menu": "SysClassRunner"})
+
+
+def test_scenario_checks_resolved_class_runner_scope_and_handles_valid_templates(monkeypatch):
+    web, page, _ = client(monkeypatch, {"unsaved": []})
+    page.navigate = lambda url: page.events.append(("navigate", url))
+    source = {"menu": "CustTable"}
+    monkeypatch.setattr(web, "_state", lambda **kw: {"fields": {"Menu": source["menu"]}})
+    js = web._js
+    monkeypatch.setattr(web, "_js", lambda op, *args: {} if op == "labels" else js(op, *args))
+    steps = [{"op": "state", "save": {"menu": "field:Menu"}},
+             {"op": "open", "menu_item": "${menu}", "company": "usmf", "class_name": "${class}"}]
+    bad = web.run_scenario(steps, {"class": "Tutorial_Apply"})
+    assert not bad["ok"] and bad["steps"][1]["error"] == "invalid_request" and page.events == []
+    source["menu"] = "SysClassRunner"
+    ok = web.run_scenario(steps, {"class": "Tutorial_Apply"})
+    assert ok["ok"] and len(page.events) == 1
+    assert parse_qs(urlsplit(page.events[0][1]).query)["cls"] == ["Tutorial_Apply"]
+
+
+@pytest.mark.parametrize("after,can_open", [([], True), (["OtherForm"], False), (None, False)])
+def test_open_rechecks_suspected_dirty_state_after_the_client_settles(monkeypatch, after, can_open):
+    web, page, _ = client(monkeypatch, None)
+    readings = iter([{"unsaved": ["DiscardedForm"]}, {} if after is None else {"unsaved": after}])
+    checks = []
+
+    def js(op, *args):
+        if op == "markErrorBoxes":
+            assert can_open and len(checks) == 2 and not page.events
+            return None
+        assert op == "model:dirty"
+        checks.append(op)
+        return next(readings)
+
+    monkeypatch.setattr(web, "_js", js)
+    monkeypatch.setattr(web, "_wait_idle", lambda timeout: timeout <= 1.2)
+    page.navigate = lambda url: page.events.append(("navigate", url))
+    if can_open:
+        web._op_open("CustTable", "usmf", None)
+        assert page.events == [("navigate", "https://example.test/?cmp=usmf&mi=CustTable")]
+    else:
+        with pytest.raises(D365WebError) as error:
+            web._op_open("CustTable", "usmf", None)
+        assert error.value.code == ("unavailable" if after is None else "conflict")
+        assert page.events == []
+    assert len(checks) == 2
+
+
+
 def test_an_iso_date_through_the_model_is_compared_by_its_raw_value(monkeypatch):
     web, page, calls = client(monkeypatch, {"acted": "SetValue", "type": "Date", "raw": True}, role="Date")
     inner = web._js
@@ -337,9 +470,18 @@ def test_a_grid_row_is_acted_on_through_the_model_only_when_it_is_the_active_row
     # D365 applies a viewmodel command to the grid's current record: another row is clicked first.
     web, page, calls = client(monkeypatch, {"acted": "SetValue", "type": "Input"})
     monkeypatch.setattr(web, "_locate", lambda *a: {"control": "Field1", "x": 10, "y": 20, "role": "Input",
-                                                    "value": "", "in_row": True, "active_row": active})
+                                                    "value": "", "in_row": True, "active_row": active,
+                                                    "row_binding": {"tracking": "1"}})
+    original_js = web._js
+    def read(op, *args):
+        if op == "locate":
+            return {**web._locate(), "value": "after"}
+        if op == "focusedAt":
+            return True
+        return original_js(op, *args)
+    monkeypatch.setattr(web, "_js", read)
     line = web._op_set([("Field1", "after")])["applied"][0]
-    assert line["via"] == via
+    assert line["via"] == via and not line.get("unverified")
     assert any(op == "model:set" for op, _ in calls) is active
     assert (("type", "after") in page.events) is not active
 
@@ -351,11 +493,164 @@ def test_a_grid_row_button_other_than_the_active_row_is_clicked(monkeypatch):
     assert not any(op == "model:press" for op, _ in calls)
 
 
-def test_a_combo_already_holding_the_value_sends_nothing(monkeypatch):
-    web, page, calls = client(monkeypatch, {"acted": "SetSelectedItem"}, role="ComboBox", value="Pick")
-    line = web._op_set([("Field1", "pick")])["applied"][0]
-    assert line["via"] == "model" and page.events == []
-    assert not any(op == "model:set" for op, _ in calls)
+@pytest.mark.parametrize("raw,expected_reason", [("2", None), ("1", "unverified"), (None, "unverified")])
+def test_a_model_combo_verifies_the_committed_enum_not_the_display_text(monkeypatch, raw, expected_reason):
+    web, page, _ = client(monkeypatch, {"acted": "SetSelectedItem", "option_value": "2"},
+                          role="ComboBox", value="Purchase discount")
+    inner = web._js
+
+    def js(op, *args):
+        if op == "locate":
+            return {"value": "Sales discount"}  # the visible label can get ahead of the model
+        if op == "model:rawValue":
+            return {"value": raw} if raw is not None else {"fallback": "no value"}
+        return inner(op, *args)
+
+    monkeypatch.setattr(web, "_js", js)
+    result = web._op_set([("Field1", "2")])
+    assert result.get("stop_reason") == expected_reason
+    assert result["applied"][0]["now"] == "Sales discount"
+    assert result["applied"][0].get("differs", False) == (raw == "1")
+    assert result["applied"][0].get("unverified", False) == (raw is None)
+    assert page.events == []
+
+
+@pytest.mark.parametrize("returned", [{"value": "Sales-Other"}, {"error": "not_found"}])
+def test_unconfirmed_field_stops_later_writes_and_scenario_actions(monkeypatch, returned):
+    web, _, calls = client(monkeypatch, {"acted": "SetValue"}, role="ComboBox",
+                           value="Purchase")
+    inner = web._js
+    monkeypatch.setattr(web, "_js", lambda op, *args: returned if op == "locate" else inner(op, *args))
+    monkeypatch.setattr(web, "_op_press", lambda *args: pytest.fail("Post was dispatched"))
+    steps = [{"op": "set", "values": [["Field1", "Sales"], ["Other", "x"]]},
+             {"op": "press", "name": "Post"}]
+    result = web._op_scenario(steps, None, stop_on_mismatch=False)
+    assert result["ok"] is False
+    assert len(result["steps"]) == 1
+    assert result["steps"][0]["error"] == "set_incomplete"
+    assert result["steps"][0]["stopped_at"] == "Field1"
+    assert sum(op == "model:set" for op, _ in calls) == 1
+
+
+def test_dialog_stops_a_scenario_before_post_even_with_optional_assertions(monkeypatch):
+    web, _, calls = client(monkeypatch, {"acted": "SetValue"}, role="Input")
+    scopes = iter([{"scope": "form", "form": "CustTable"}, {"scope": "dialog", "form": "SysBoxForm"}])
+    inner = web._js
+    monkeypatch.setattr(web, "_js", lambda op, *args: next(scopes) if op == "scope" else inner(op, *args))
+    monkeypatch.setattr(web, "_op_press", lambda *args: pytest.fail("Post was dispatched"))
+    result = web._op_scenario([{"op": "set", "values": {"Field1": "after"}},
+                               {"op": "press", "name": "Post"}], None, stop_on_mismatch=False)
+    assert result["ok"] is False and len(result["steps"]) == 1
+    assert result["steps"][0]["stop_reason"] == "dialog"
+    assert "now" not in result["steps"][0]["details"]["applied"][0]
+    assert sum(op == "model:set" for op, _ in calls) == 1
+
+
+@pytest.mark.parametrize("case,stop,result", [
+    ("warning", True, "matched"),
+    ("dialog", True, "matched"),
+    ("invalid_editor", True, "matched"),
+    ("wrong_message", False, "stopped"),
+    ("extra_warning", False, "stopped"),
+    ("wrong_field", False, "stopped"),
+    ("same_only", False, "stopped"),
+    ("no_readback", False, "stopped"),
+    ("took_with_warning", False, "stopped"),
+    ("accepted", True, "mismatch_stop"),
+    ("accepted", False, "mismatch_continue"),
+])
+def test_expected_field_refusal_continues_only_with_fresh_field_evidence(monkeypatch, case, stop, result):
+    web, _, _ = client(monkeypatch, {"acted": "SetValue"})
+    warning = {"severity": "warning", "text": "Customer is stopped for All."}
+    other = {"severity": "error", "text": "The currency is invalid."}
+    field = "Other" if case == "wrong_field" else "Field1"
+    before = {"scope": "dialog", "form": "SalesCreateOrder"}
+    dialog = {"scope": "dialog", "form": "SysBoxForm", "message": warning} if case == "dialog" else None
+    noticed = [other] if case == "wrong_message" else (
+        [warning, other] if case == "extra_warning" else (
+            [] if case in ("accepted", "same_only", "dialog") else [warning]))
+    new = [m for m in noticed if case != "warning"]  # identical text re-issued via a DOM notice
+    field_read = {"control": "Field1", "scope": "dialog", "form": "SalesCreateOrder", "value": ""}
+    actual = "after" if case in ("accepted", "took_with_warning", "invalid_editor") else ""
+    if case == "invalid_editor":
+        field_read.update(value=actual, invalid=True)
+    state = dict(before, messages=[warning] if case == "same_only" else [])
+    if new:
+        state["new_messages"] = new
+    if dialog:
+        state.update(scope="dialog", form="SysBoxForm")
+    monkeypatch.setattr(web, "_after_step", lambda messages, **kw: dict(state, **kw))
+    scope_reads = iter([before, state])
+    def js(op, *args):
+        if op == "scope":
+            return next(scope_reads)
+        if op == "messages":
+            return [warning] if case == "same_only" else []
+        if op == "setWatch":
+            if args[0] == "start":
+                return True
+            return {"messages": noticed, "dialog": dialog, "field": None if case == "no_readback" else field_read}
+        if op == "locate":
+            return {"value": actual}
+        if op == "model:set":
+            return {"acted": "SetValue"}
+        return {}
+    monkeypatch.setattr(web, "_js", js)
+    pressed = []
+    def press(name, nth):
+        pressed.append(name)
+        return before
+    monkeypatch.setattr(web, "_op_press", press)
+    args = [{"op": "set", "values": {field: "after"}, "expect_refusal": "is stopped"},
+            {"op": "press", "name": "Cancel"}]
+    if case == "wrong_field":
+        # Reject even if D365's report identifies an attempted field outside this step.
+        run = web._op_set
+        def wrong(values, **opts):
+            changed = run(values, **opts)
+            changed.update(stopped_at="OtherField", refusal_evidence={"field": "OtherField", "messages": [warning]})
+            return changed
+        monkeypatch.setattr(web, "_op_set", wrong)
+    answer = web._op_scenario(args, None, stop)
+    assert answer["ok"] is (result == "matched")
+    assert pressed == (["Cancel"] if result in ("matched", "mismatch_continue") else [])
+    step = answer["steps"][0]
+    if result == "matched":
+        assert step["expected_refusal_met"] is True and step["refused"] is True
+        assert step["refusal"]["field"] == "Field1"
+        assert step["refusal"]["messages"] == [warning]
+        assert step["details"]["applied"][-1]["now"] == actual
+        if case == "invalid_editor":
+            assert step["details"]["applied"][-1]["invalid"] is True
+        if dialog:
+            assert step["refusal"]["dialog"] == {"scope": "dialog", "form": "SysBoxForm"}
+    elif result.startswith("mismatch"):
+        assert step["expected_refusal_met"] is False
+        assert step["mismatch"] == ["expected refusal, value accepted"]
+    else:
+        assert step["error"] == "set_incomplete"
+
+
+def test_reissued_warning_still_stops_an_ordinary_set_as_validation(monkeypatch):
+    web, _, _ = client(monkeypatch, {"acted": "SetValue"})
+    original = web._js
+    warning = {"severity": "warning", "text": "Customer is stopped for All."}
+
+    def js(op, *args):
+        if op == "messages":
+            return [warning]
+        if op == "setWatch":
+            return True if args[0] == "start" else {"messages": [warning]}
+        if op == "locate":
+            return {"value": ""}
+        return original(op, *args)
+
+    monkeypatch.setattr(web, "_js", js)
+    result = web._op_scenario([{"op": "set", "values": {"Field1": "after"}},
+                               {"op": "press", "name": "Post"}], None, False)
+    assert not result["ok"] and len(result["steps"]) == 1
+    assert result["steps"][0]["error"] == "set_incomplete"
+    assert result["steps"][0]["stop_reason"] == "validation"
 
 
 @pytest.mark.parametrize("key,explicit", [("Field1", False), ("Field1[0]", True), ("Field1[2]", True)])
@@ -452,12 +747,14 @@ def test_a_lookup_without_nth_lets_the_active_row_choose(monkeypatch, given, exp
 
 # --- full-module review fixes ------------------------------------------------------------------------
 
-@pytest.mark.parametrize("typed,now,differs", [
-    ("ABC", "ABC1", True), ("618160", "618160-001---", False), ("1,5", "15", True),
-    ("1234.5", "1,234.50", False), ("125", "125.00", False), ("abc", "ABC", False)])
-def test_value_differs_allows_only_d365s_own_formatting(typed, now, differs):
+@pytest.mark.parametrize("role,typed,now,differs", [
+    ("Input", "ABC", "ABC1", True), ("SegmentedEntry", "618160", "618160-001---", False),
+    ("Input", "ITEM", "ITEM-B", True), ("Input", "000123", "123", True),
+    ("Int64", "9007199254740992", "9007199254740993", True), ("Real", "1,5", "15", True),
+    ("Real", "1234.5", "1,234.50", False), ("Real", "125", "125.00", False), ("Input", "abc", "ABC", False)])
+def test_value_differs_allows_only_d365s_own_formatting(role, typed, now, differs):
     from boring_pondnt.d365web_client import value_differs
-    assert value_differs(typed, now) is differs
+    assert value_differs(typed, now, role) is differs
 
 
 def test_punctuation_keys_get_their_own_virtual_keys():
@@ -498,18 +795,18 @@ def test_the_idle_close_keeps_a_browser_with_unsaved_changes(monkeypatch):
     monkeypatch.setattr(web, "_evaluate_lib", lambda op, *a: {"unsaved": []})
     web._close_idle()
     assert closed == [True]
-    # a page that does not answer is waited for three times, then closed; a dead browser at once
+    # Repeated unreadable state keeps the live browser. A dead connection can be cleaned up.
     def broken(op, *a):
         raise RuntimeError("target gone")
     monkeypatch.setattr(web, "_evaluate_lib", broken)
-    for expected in ([True], [True], [True], [True, True]):
+    for _ in range(5):
         web.last_used = time.monotonic() - 3600
         web._close_idle()
-        assert closed == expected
+        assert closed == [True]
     web.browser.conn.closed = True
     web.last_used = time.monotonic() - 3600
     web._close_idle()
-    assert closed == [True, True, True]
+    assert closed == [True, True]
     web.browser = None
     web.shutdown()
 
@@ -542,7 +839,7 @@ def test_a_line_break_is_never_typed_into_a_one_line_field(monkeypatch):
                                                ("10:00", "10:00 am", False), ("ABC", "ABC def", True)])
 def test_value_differs_lets_d365_complete_a_date_or_a_time(typed, now, differs):
     from boring_pondnt.d365web_client import value_differs
-    assert value_differs(typed, now) is differs
+    assert value_differs(typed, now, "DateTime") is differs
 
 
 def test_a_confirm_is_cancelled_and_an_alert_or_leave_question_accepted():

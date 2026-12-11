@@ -17,6 +17,15 @@ WEB_BAD = [
     {"op": "open", "menu_item": "../bad"}, {"op": "open", "menu_item": "X", "kind": "invalid"},
     {"op": "state", "full": "yes"}, {"op": "state", "max_rows": "many"},
     {"op": "press", "name": "OK", "nth": -1},
+    {"op": "press", "name": "Save", "verify_save": {"grid": "Grid", "match": {}}},
+    {"op": "press", "name": "Save", "verify_save": {"grid": "Grid", "match": {"*": "X"}}},
+    {"op": "press", "name": "Save", "verify_save": {"grid": "Grid", "match": {"Aisle": 7}}},
+    {"op": "set", "values": {"Field": "A"}, "expect_refusal": True},
+    {"op": "set", "values": {"Field": "A"}, "expect_refusal": ""},
+    {"op": "press", "name": "OK", "expect_refusal": "is stopped"},
+    {"op": "press", "name": "Save", "allow_unverified": "true"},
+    {"op": "press", "name": "Save", "allow_unverified": True,
+     "verify_save": {"grid": "Grid", "match": {"Aisle": "A01"}}},
     {"op": "set", "values": [{"field": "X"}]},
     {"op": "set", "values": {"X": []}}, {"op": "key", "keys": ""},
     {"op": "lookup"}, {"op": "select_row", "match": ["X"]},
@@ -107,7 +116,7 @@ def test_web_saved_values_remain_runtime_dependencies(web, tmp_path):
 def test_numeric_page_dependency_checked_before_dependent_step(web, tmp_path, saved, ok):
     effects = []
     web._op_press = lambda *args: {"scope": "form", "caption": saved}
-    web._op_select_row = lambda *args: effects.append(args) or {"scope": "form"}
+    web._op_select_row = lambda *args: effects.append(args) or {"scope": "form", "selection_verified": True}
     web._js = lambda *args: {}
     server = create_server(web, tmp_path)
     error, result = call(server, "web_run_scenario", {"steps": [

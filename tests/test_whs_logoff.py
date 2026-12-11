@@ -73,6 +73,19 @@ def test_app_failure_falls_back_after_one_fresh_logoff_read_per_company(tmp_path
     assert "HTTP 403" in logs and "must not reach" not in logs
 
 
+def test_app_logoff_leaves_a_process_guide_error_while_discovery_is_pending(monkeypatch):
+    fake = FakeAos("login.xml", "menu-main.xml", "menu-inbound.xml", "menu-main.xml", "login.xml")
+    c = app(fake)
+    c.login("W1", "1")
+    error = sample("poreceive-ponum-error.xml").replace('name="Cancel"', 'name="CancelExitProcess"')
+    c.session("W1").page = parse_page(error)
+    assert c.session("W1").page.message["kind"] == "error"
+    monkeypatch.setattr(c.logoff_items, "get", lambda *a: pytest.fail("waited for discovery"))
+    assert c.logoff("W1").is_login
+    for wire, name in zip(fake.requests[-3:], ("CancelExitProcess", "Back", "Log off"), strict=True):
+        assert parse_page(wire["_xml"]).control(name).data == "1"
+
+
 def test_app_config_works_when_entity_is_forbidden():
     fake = FakeAos("login.xml", "menu-main.xml", "login.xml")
     fake.lookup_reply = Response(403, "")
@@ -128,6 +141,67 @@ def form(page, buttons=(), label="quit session"):
     backend._press = lambda name: web._action(pressed.append, name)
     backend._logoff_worker = "W1"
     return backend, pages, pressed
+
+
+def test_form_logoff_leaves_a_process_guide_error_while_discovery_is_pending(monkeypatch):
+    backend, pages, pressed = form(SignedInPage())
+    def raw(caption, *names):
+        return page_from_form({"caption": caption, "controls": [
+            {"name": n, "role": "Label" if n == "error" else "CommandButton", "text": n}
+            for n in names
+        ]})
+    pages[:0] = [raw("Item Inquiry", "error", "OK", "CancelExitProcess"), raw("Menu", "Back"), raw("Menu", "Log off")]
+    del pages[-2]  # the default fixture's custom logoff menu
+    monkeypatch.setattr(backend.logoff_items, "get", lambda *a, **kw: pytest.fail("waited for discovery"))
+    assert backend._walk_out()["page"] == "Login"
+    assert pressed == ["CancelExitProcess", "Back", "Log off"]
+
+
+CLOSED_LINE = "Work line status cannot be updated because current status is Closed. Work id TEST-1, Line number 2.00."
+
+
+@pytest.mark.parametrize("lookup_status", [200, 403])
+def test_closed_put_returns_terminal_server_state_over_mcp(tmp_path, lookup_status):
+    # Model the protocol shape of a device still on its put after Complete work in the web client.
+    from xml.etree import ElementTree as ET
+    page = parse_page(sample("poreceive-ponum-error.xml")).root
+    controls = page.find("Controls")
+    controls.set("PageTitle", "Sales picking")
+    controls.set("MenuItemName", "Sales picking")
+    controls.find("Control[@name='error']").set("label", CLOSED_LINE)
+    page.find("Step").set("Id", "OutboundPut")
+    reply = (200, json.dumps(ET.tostring(page, encoding="unicode")))
+    fake = FakeAos("login.xml", "menu-main.xml", reply, reply)
+    fake.lookup_reply = Response(lookup_status, '{"value":[]}')
+    server = server_for(fake, tmp_path)
+    who = {"worker": "W1"}
+    assert not call(server, "whs_login", {**who, "password": "1"})[0]
+    assert not call(server, "whs_submit", {**who, "press": "Inbound"})[0]
+    error, result = call(server, "whs_logoff", who)
+    assert error and result["status"] == "failed" and result["code"] == "stuck_server_state"
+    assert result["page"]["step"]["id"] == "OutboundPut" and CLOSED_LINE in result["message"]
+    assert call(server, "whs_screen", who)[1]["message"]["text"] == CLOSED_LINE
+    assert len(fake.requests) == 4 and parse_page(fake.requests[-1]["_xml"]).control("Cancel").data == "1"
+
+
+@pytest.mark.parametrize("message,page_type,expected", [
+    (CLOSED_LINE, "Sales picking", "stuck_server_state"),
+    ("", "Sales picking", "stuck"),
+    (CLOSED_LINE, "Menu", "stuck"),
+])
+def test_form_cancel_that_returns_the_same_page(message, page_type, expected):
+    backend, pages, pressed = form(SignedInPage())
+    pages[:] = [page_from_form({"caption": page_type, "controls": [
+        {"name": "WMSLocationId", "value": "STAGE-01", "readonly": True},
+        {"name": "error", "role": "Label", "text": message},
+        {"name": "Cancel", "role": "CommandButton", "text": "Cancel"},
+        {"name": "OK", "role": "CommandButton", "text": "OK"},
+    ]})]
+    with pytest.raises(D365WebError) as raised:
+        backend._walk_out()
+    assert raised.value.code == expected and pressed == ["Cancel"]
+    if expected == "stuck_server_state":
+        assert raised.value.details["page"]["message"]["text"] == message
 
 
 def test_form_fetch_from_signed_in_page_finds_custom_title_and_caches():

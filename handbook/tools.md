@@ -20,7 +20,9 @@ Use exec for bounded short commands and core job_start for longer work.
 Retain its job_id, observe with core job_wait and inspect job_output for
 exit status, timeout and evidence. “Started” or a terminal job state alone
 does not establish success. Core and D365 jobs use completed/cancelled/failed;
-job_wait reports settled and wait_expired. An expired wait is a normal answer:
+Use job_wait(mode="any") to collect the first free lane. Remove terminal IDs
+from finished and resolve per-ID refusals before waiting on the others. The
+default waits for all IDs. job_wait reports settled and wait_expired. An expired wait is a normal answer:
 wait again for the same job, never start the work again.
 
 Batch groups independent known steps of the same server (currently up to 32
@@ -60,14 +62,18 @@ in labelled fields masked; it runs arbitrary PowerShell, so the same authority a
 Compiled references: `xref` with `what` = info, names (name), references (path; direction used_by or
 uses) or hierarchy (name; direction down or up).
 
-Separately authorized standalone d365_build, d365_db_sync and
-d365_best_practice operations return D365 job IDs. Observe them with d365_job,
-not core job_wait/job_output; inspect exit/errors and d365_results diagnostics.
-The VS boundary and build/sync coordination remain in force.
+Check whether VS is running with the model's solution open. Use the
+[VS workflow](visualstudio.md) while it owns the model. For development
+without VS, use pondNT file tools and d365_build, d365_best_practice and
+d365_db_sync. Coordinate concurrent work and observe D365 jobs with
+d365_job. Check exit status and diagnostics.
 
-d365_results selects compatible diagnostic files from pondNT and package
-locations. Inspect returned file/time and scope: latest available is not a
-receipt linking the log to your source revision. If package lookup fails and
+Pass your build or best-practice job's ID to d365_results to read only
+that job's diagnostics. It reports an unsettled job or a settled job with
+no retained file. Without an ID, d365_results finds the latest compatible
+pondNT or package file. Inspect its time and scope before attributing it
+to your build. The d365_job list also reports raw application and platform
+builds from the box's InstallationRecords. If package lookup fails and
 pondNT logs exist, the result includes `package_lookup_error` and a warning:
 only pondNT logs were checked; newer package results may exist. Without a local
 log, the lookup error is returned. A VS build may produce a

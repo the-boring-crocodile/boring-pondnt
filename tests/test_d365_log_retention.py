@@ -15,6 +15,9 @@ def test_only_expired_confirmed_managed_logs_are_pruned(tmp_path):
     for directory in (old, pending, fresh):
         directory.mkdir()
         (directory / "build.log").write_text("synthetic diagnostics")
+    diagnostics = old / "diagnostics" / "Example"
+    diagnostics.mkdir(parents=True)
+    (diagnostics / "Dynamics.AX.Example.xppc.xml").write_text("expired diagnostics")
     ended = old / "ended"
     ended.touch()
     stale = time.time() - RETENTION_SECONDS - 60

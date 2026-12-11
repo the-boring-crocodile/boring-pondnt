@@ -4,29 +4,32 @@ Read before solution work, metadata changes, builds or IDE troubleshooting.
 
 ## The owner boundary
 
-**Everything Visual Studio manages is handled through VS/GitHub Copilot
-tooling.** This is an explicit working requirement, not a cache hypothesis.
+Before editing model files, check the IDE session or look for a running
+`devenv.exe` on the development host. If VS is running, confirm which
+solution it has open. Ask the owner if you cannot determine this. Recheck
+if the IDE session changes. While the model's solution is open, use its
+Visual Studio/Copilot tools. VS keeps its own buffers, project membership
+and designer state. It can miss an external edit and overwrite it on the
+next save or lose project membership.
 
-It covers creation, editing, renaming, deletion, project membership,
-designer-backed metadata, source-control actions, build/debug operations and
-cleanup of generated artifacts. A file need not appear in the open-files list
-to be VS-managed. A package link and its repository target may be the same file.
+In that session, keep creation, edits, project registration, source-control
+actions, builds, debugging and generated-artifact cleanup in VS. Use the
+IDE for build and sync and leave hand-written model XML and manual
+XppMetadata cleanup outside this workflow. A package link can address the
+same file as the repository. If an IDE tool fails,
+prepare the smallest exact action for the owner in VS and verify the result.
+Independent read-only inspection can supply evidence within the owner's
+scope.
 
-Do not substitute pondNT file writes, PowerShell, hand-written model XML,
-an alternate path or manual XppMetadata deletion. An IDE tool failure does
-not change authority. If the required IDE capability is unavailable, prepare
-the smallest exact action for the owner to perform in VS, then verify its
-result. Do not claim to have operated a designer you cannot control.
-
-pondNT can support work outside this ownership boundary. Independent,
-read-only inspection is evidence, never a route to manage VS state. If the
-owner's task restricts even that inspection to VS tools, follow the narrower
-scope. External build/sync tools are not substitutes for this VS workflow.
+For a model developed without VS, use pondNT file tools, `d365_build`,
+`d365_best_practice` and `d365_db_sync`. Check the actual session before
+choosing the route. Follow the metadata rules in [d365.md](d365.md) in either
+case.
 
 ## Establish what the IDE owns
 
-Record the VS, Copilot and pondNT versions and inspect this session's native
-tool schemas. The path/edit examples below were observed in VS 2022; they are
+The rest of this page applies to VS sessions. Record the VS, Copilot and
+pondNT versions and inspect this session's native tool schemas. The path/edit examples below were observed in VS 2022; they are
 starting points, not established VS 2026 behavior. An installed extension's
 manifest version does not independently prove which version the IDE loaded.
 

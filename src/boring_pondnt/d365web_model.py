@@ -32,6 +32,13 @@ MODEL_LIB = r"""(function (op, a) {
     try { return $dyn.context(el); } catch (e) { return null; }
   };
   const peek = v => { try { return ($dyn.isObservable && $dyn.isObservable(v)) ? $dyn.peek(v) : v; } catch (e) { return undefined; } };
+  const comboValue = (c, items = peek(c.Items)) => {
+    // Dynamic WHS combos expose the label in Value and the option ID in SelectedItem.
+    const selected = peek(c.SelectedItem);
+    if (['string', 'number'].includes(typeof selected) && Array.isArray(items)
+        && items.some(item => String(item.Value) === String(selected))) return selected;
+    return peek(c.Value);
+  };
   const isCmd = f => typeof f === 'function' || (f && $dyn.isObservable && $dyn.isObservable(f) && typeof $dyn.peek(f) === 'function');
   const call = (c, name, args) => { $dyn.callFunction(c[name], c, args || []); };
   // a[1] of the grid ops: the current scope's form; only its grid, never a same-named one behind a dialog
@@ -123,14 +130,28 @@ MODEL_LIB = r"""(function (op, a) {
     call(L.fc, 'SelectionCompleted');
     return {acted: 'SelectionCompleted'};
   }
-  if (op === 'dirty') {  // a read: the visible forms whose data sources hold unsaved changes
-    const out = [];
+  if (op === 'dirty') {  // visible forms whose datasources hold unsaved changes
+    const dirty = [];
+    let unknown = false;
     for (const f of document.querySelectorAll('[data-dyn-form-name]')) {
       if (f.offsetParent === null) continue;
-      let fc = null; try { fc = $dyn.context(f); } catch (e) { fc = null; }
-      try { if (fc && typeof fc.AreDataSourcesDirty === 'function' && fc.AreDataSourcesDirty()) out.push(f.getAttribute('data-dyn-form-name')); } catch (e) { /* unreadable: not reported */ }
+      let fc, state;
+      try {
+        fc = window.$dyn?.context?.(f);
+        if (typeof fc?.AreDataSourcesDirty !== 'function') continue;
+        state = fc.AreDataSourcesDirty();
+      } catch (e) { unknown = true; continue; }
+      if (typeof state !== 'boolean') { unknown = true; continue; }
+      if (!state) continue;
+      const detail = {form: f.getAttribute('data-dyn-form-name')};
+      try {
+        const sources = Object.entries(fc.DataSource?._relatedCollections || {});
+        if (sources.length) detail.datasources = sources.filter(([, source]) => peek(source.IsDirty) === true)
+          .map(([name]) => name);
+      } catch (e) { /* The form still reports dirty. */ }
+      dirty.push(detail);
     }
-    return {unsaved: Array.from(new Set(out))};
+    return {unsaved: Array.from(new Set(dirty.map(f => f.form))), dirty_forms: dirty, unsaved_unknown: unknown};
   }
   if (op === 'secretState') {  // a[0..2] x, y, control: D365 knows whether its password control holds a value
     const c = ctxAt(a[0], a[1], a[2]);
@@ -138,7 +159,8 @@ MODEL_LIB = r"""(function (op, a) {
   }
   if (op === 'rawValue') {  // a[0..2] x, y, control: D365's own value (an ISO date), not the display text
     const c = ctxAt(a[0], a[1], a[2]);
-    return c && 'Value' in c ? {value: String(peek(c.Value) ?? '')} : {fallback: 'no value'};
+    const value = c && (c._typeName === 'ComboBox' ? comboValue(c) : peek(c.Value));
+    return value === undefined || !c ? {fallback: 'no value'} : {value: String(value ?? '')};
   }
   if (op === 'hasNextPage') {
     const el = gridIn(a[0], a[1]);
@@ -157,13 +179,21 @@ MODEL_LIB = r"""(function (op, a) {
     const want = String(a[3]);
     if (type === 'ComboBox') {
       if (!isCmd(c.SetSelectedItem)) return {fallback: 'combo without SetSelectedItem'};
-      const items = peek(c.Items) || [];
+      const items = peek(c.Items);
+      if (!Array.isArray(items)) return {fallback: 'combobox options unavailable in the model'};
       const norm = s => String(s).trim().toLowerCase();
-      const item = items.find(i => norm(i.Label) === norm(want)) || items.find(i => String(i.Value) === want.trim());
-      if (!item) return {error: 'no_option', type, options: items.map(i => i.Label)};
+      const hits = items.filter(i => norm(i.Label) === norm(want) || String(i.Value) === want.trim());
+      if (hits.length !== 1) return {error: hits.length ? 'ambiguous_option' : 'no_option', type,
+        options: items.map(i => i.Label)};
+      const item = hits[0], option_value = String(item.Value);
+      const current = comboValue(c, items);
+      if (current !== undefined && String(current) === option_value) {
+        return {acted: 'none', type, option_value, unchanged: true};
+      }
       call(c, 'SetSelectedItem', [item.Value]);
-      return {acted: 'SetSelectedItem', type, value: item.Label};
+      return {acted: 'SetSelectedItem', type, option_value};
     }
+    if (a[5]) return {fallback: 'combobox presented by the editor: select from its list'};
     if (type === 'CheckBox') {
       if (!isCmd(c.toggleValue)) return {fallback: 'checkbox without toggleValue'};
       const v = peek(c.Value), on = v === true || ['1', 'true', 'yes'].includes(String(v).toLowerCase());
@@ -200,10 +230,11 @@ STALL_ROUNDS = 3  # LoadNextPage rounds without new rows before a read gives up 
 
 def set_value(js: Js, found: dict[str, Any], value: str, checked: bool | None) -> dict[str, Any] | None:
     """One model action for a located field. None: the model did not act (use input for this step).
-    A dict with error `no_option` is D365's own answer (the combo has no such option) and must not fall
-    back; any other answer without `acted` means nothing was sent, so input may act."""
-    result = js("model:set", found["x"], found["y"], found["control"], value, checked)
-    if isinstance(result, dict) and (result.get("acted") or result.get("error") == "no_option"):
+    A missing or ambiguous combo option is a model refusal. Input may act only when the model
+    did not dispatch and did not refuse the option."""
+    result = js("model:set", found["x"], found["y"], found["control"], value, checked,
+                found.get("role") == "ComboBox")
+    if isinstance(result, dict) and (result.get("acted") or result.get("error") in ("no_option", "ambiguous_option")):
         return result
     return None
 
@@ -273,16 +304,18 @@ def pick_lookup_row(js: Js, pick: str, wait_idle: Callable[[], Any], cap: int, m
             rows = max(rows, step.get("rows", 0))
             if stalled >= STALL_ROUNDS:
                 return {}
-            wait_idle()
+            if wait_idle() is False:
+                return {"error": "settle_timeout"}
             continue
         if not step.get("acted"):
             return {"complete": bool(step.get("complete"))}
-        wait_idle()
+        if wait_idle() is False:
+            return {"error": "settle_timeout"}
         done = js("model:lookupCommit")
         if isinstance(done, dict) and done.get("acted"):
             return {"picked": True, "values": [str(v) for v in step.get("values") or []]}
-        return {}
-    return {}
+        return {"error": "lookup_unverified"}
+    return {"error": "settle_timeout"}
 
 
 def cancel_lookup(js: Js) -> bool:
@@ -291,14 +324,26 @@ def cancel_lookup(js: Js) -> bool:
     return isinstance(result, dict) and bool(result.get("acted"))
 
 
-def unsaved_forms(js: Js, strict: bool = False) -> list[str] | None:
-    """The visible forms with unsaved changes (D365's own AreDataSourcesDirty); [] when none. Unreadable:
-    [] for the state report (it never fails a step); None with `strict`, for a guard that must not guess."""
+def dirty_state(js: Js) -> dict[str, Any]:
+    """Read D365's unsaved forms and any dirty datasource names they expose."""
     try:
         result = js("model:dirty")
     except Exception:
-        return None if strict else []
+        return {"unsaved_unknown": True}
     forms = result.get("unsaved") if isinstance(result, dict) else None
     if not isinstance(forms, list):
-        return None if strict else []
-    return [str(f) for f in forms]
+        return {"unsaved_unknown": True}
+    state: dict[str, Any] = {}
+    if forms:
+        state["unsaved"] = [str(form) for form in forms]
+        if result.get("dirty_forms"):
+            state["dirty_forms"] = result["dirty_forms"]
+    if result.get("unsaved_unknown"):
+        state["unsaved_unknown"] = True
+    return state
+
+
+def unsaved_forms(js: Js, strict: bool = False) -> list[str] | None:
+    """Return no verdict on an unreadable strict check, unless a dirty form is already known."""
+    state = dirty_state(js)
+    return state.get("unsaved") or (None if strict and state.get("unsaved_unknown") else [])

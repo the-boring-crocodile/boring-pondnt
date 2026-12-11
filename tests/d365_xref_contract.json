@@ -1,7 +1,7 @@
 {
   "d365_build": {
     "name": "d365_build",
-    "description": "Start a package build job. Poll d365_job, then read diagnostics with d365_results(kind=compile).",
+    "description": "Start a package build. Poll d365_job and pass its job ID to d365_results.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -35,25 +35,29 @@
   },
   "d365_results": {
     "name": "d365_results",
-    "description": "Read the latest compile, best-practice or sync diagnostics. Match the result's file and time to your run.",
+    "description": "Read build or best-practice diagnostics by job ID, or the latest compatible file or sync log.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
         "module": {
-          "description": "Package name. Required for compile and best_practice. Ignored for sync.",
+          "description": "Package name, inferred with job_id. Ignored for sync.",
           "type": [
             "string",
             "null"
           ]
         },
         "kind": {
-          "default": "compile",
+          "description": "Defaults to compile or the job's kind.",
           "enum": [
             "compile",
             "best_practice",
-            "sync"
+            "sync",
+            null
           ],
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "warnings": {
           "description": "Include warnings. Defaults to true for best_practice, false otherwise.",
@@ -68,6 +72,13 @@
           "maximum": 500,
           "minimum": 1,
           "type": "integer"
+        },
+        "job_id": {
+          "description": "Read diagnostics for this build or best-practice job.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "type": "object"
@@ -120,7 +131,7 @@
   },
   "d365_best_practice": {
     "name": "d365_best_practice",
-    "description": "Start a model check job. Poll d365_job, then call d365_results(kind=best_practice).",
+    "description": "Start a model check. Poll d365_job and pass its job ID to d365_results.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -197,7 +208,7 @@
   },
   "d365_job": {
     "name": "d365_job",
-    "description": "Read jobs or wait for one to finish. Omit job_id to list. stop changes job state and needs a writer.",
+    "description": "List jobs and D365 builds, or wait for one job. Stopping needs a writer.",
     "input_schema": {
       "additionalProperties": false,
       "properties": {
@@ -222,7 +233,7 @@
         "wait_seconds": {
           "default": 0,
           "description": "Seconds to wait for one job. Zero reads status immediately. A service may set a lower limit.",
-          "maximum": 60,
+          "maximum": 103,
           "minimum": 0,
           "type": "number"
         }

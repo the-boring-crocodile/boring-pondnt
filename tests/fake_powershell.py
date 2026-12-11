@@ -10,6 +10,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -53,7 +54,7 @@ def session() -> None:
     if os.environ.get("FAKE_PS_MODE") == "no_module":
         ready = {"ok": False, "error": "The specified module 'd365fo.tools' was not loaded"}
     else:
-        ready = {"ok": True, "version": "0.7.34-fake"}
+        ready = {"ok": True, "version": "0.7.34-fake", "metadata_dir": os.environ.get("FAKE_PS_METADATA_DIR")}
     if os.environ.get("FAKE_PS_MODE") == "bad_ready":
         ready = []
     print("@@READY " + json.dumps(ready), flush=True)
@@ -80,6 +81,12 @@ def session() -> None:
             print("@@RESULT " + json.dumps({"ok": True, "value": {"found": False, "folder": "C:\\x"}}), flush=True)
             continue
         if "-OutputCommandOnly" in script:  # d365fo.tools writes the command to the host, returns nothing
+            if "Invoke-D365ModuleBuild" in script or "Invoke-D365BestPractice" in script:
+                module = re.search(r" -Module '([^']+)'", script)[1]
+                log_path = re.search(r" -LogPath '((?:[^']|'')*)'", script)[1]
+                folder = Path(log_path.replace("''", "'")) / module
+                folder.mkdir(parents=True, exist_ok=True)
+                print(f'-log="{folder}"', flush=True)
             print(SECRET_LINE, flush=True)
             print("@@RESULT " + json.dumps({"ok": True, "value": None}), flush=True)
             continue
@@ -97,6 +104,17 @@ def job(text: str) -> None:
     child()
     print("Import done", flush=True)
     print(SECRET_LINE, flush=True)
+    if "Invoke-D365ModuleBuild" in text or "Invoke-D365BestPractice" in text:
+        module = re.search(r" -Module '([^']+)'", text)[1]
+        log_path = re.search(r" -LogPath '((?:[^']|'')*)'", text)[1]
+        if module != "NoDiagnostics":
+            folder = Path(log_path.replace("''", "'")) / "fixture-results"
+            folder.mkdir()
+            job_id = folder.parents[2].name
+            extension = "xppbp" if "Invoke-D365BestPractice" in text else "xppc"
+            (folder / f"Dynamics.AX.{module}.{extension}.xml").write_text(
+                f"<Diagnostics><Diagnostic><Severity>Error</Severity>"
+                f"<Message>{job_id}</Message></Diagnostic></Diagnostics>")
     if "SlowJob" in text:
         time.sleep(3600)
     print("Build completed: 0 errors", flush=True)

@@ -161,9 +161,11 @@ Windows, then verify an authenticated read from the Pond. A listening port
 alone is not the check. The tunnel guide owns setup, reconnection and teardown.
 
 **Evidence:** Linux-Pond-to-Windows development and test work has been
-exercised through these services. Visual Studio designers, debugging and
-IDE-owned project or element registration remain Windows/IDE work; the
-tunnel does not replace them.
+exercised through these services. Check whether VS is running with the
+model's solution open. Use VS tools for that model while it is open.
+They keep its buffers, project membership and designer state in sync.
+For development without VS, use pondNT file and D365 tools and keep the
+same [metadata checks](../handbook/d365.md).
 
 ## One notebook across environments
 
@@ -247,8 +249,8 @@ the expected database effects, before asking the assistant to act.
 | Step | Tool owner | What to check |
 |---|---|---|
 | Understand the existing behaviour | Sourcecache and D365 `xref` | Relevant code, labels and callers; the index matches the source version under investigation. |
-| Make the change | Core file tools and the IDE | Review the diff; keep project/element registration with Visual Studio. |
-| Compile and sync if needed | D365 service | Collect the job and inspect diagnostics; a started build is not a passed build. |
+| Make the change | VS tools for an open solution, pondNT file tools for development without VS | Review the diff and check the designer-saved metadata format. |
+| Compile and sync if needed | VS for an open solution, D365 service for standalone work | Inspect diagnostics for the actual build or job. |
 | Prepare and inspect the UI | d365web | Correct company, form and fixture; verify each intended transition. |
 | Exercise receiving | d365whsapp | Correct backend, worker and next screen; stop at an unexpected result. |
 | Verify the effect | D365 read-only SQL queries | Expected quantity, work and exception records; no unintended receipt or duplicate. |

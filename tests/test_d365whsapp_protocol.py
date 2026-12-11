@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from boring_pondnt.d365whsapp_protocol import (BUTTON_CLICKED, ProtocolError, build_request, escape_attribute_whitespace,
-                                           parse_page, parse_service_error)
+                                           parse_page, parse_service_error, validate_submission)
 
 SAMPLES = Path(__file__).parent / "d365whsapp_samples"
 
@@ -72,6 +72,56 @@ def test_echo_changes_only_values_and_the_pressed_button():
     assert "PagePattern=" in request  # the server picks the MobileApp translator by this
     assert 'DeviceId="{11111111-AAAA-4AAA-8AAA-111111111111}"' in request
     assert parse_page(raw).control("Qty").data == ""  # the page itself is untouched
+
+
+@pytest.mark.parametrize("press", [None, "OK"])
+def test_choice_without_returned_options_is_refused(press):
+    page = parse_page(sample("poreceive-qty-tab.xml"))
+    option = page.root.find("./Controls/Control[@name='UOM']")
+    assert option is not None
+    option.set("data", "")
+    option.set("selected", "")
+    page = parse_page(ET.tostring(page.root, encoding="unicode"))
+
+    with pytest.raises(ProtocolError, match="no choices available") as raised:
+        validate_submission(page, {"UOM": "pcs"}, press)
+    assert raised.value.code == "conflict"
+    validate_submission(page, {"UOM": ""}, press)
+
+
+@pytest.mark.parametrize("step, press, values, selected, from_status, expected_to, expected_from", [
+    ("Confirmation", "OK", None, "Blocking", "Available", "Blocking", "Available"),
+    ("Confirmation", "OK", {"InventStatusId": "BK-BLK"}, "Blocking", "Available", "BK-BLK", "Available"),
+    ("Confirmation", "OK", None, "Unknown", "Available", "Available||BK-BLK||Blocking", "Available"),
+    ("Confirmation", "Cancel", None, "Blocking", "Available|", "Available||BK-BLK||Blocking", "Available||BK-BLK||Blocking"),
+    ("UOM", "OK", None, "Blocking", "Available", "Available||BK-BLK||Blocking", "Available"),
+    ("Confirmation", "OK", None, "Blocking", "Available|", None, None),
+])
+def test_native_status_echoes_choices_as_data(step, press, values, selected, from_status, expected_to, expected_from):
+    raw = f"""<ParentNode>
+        <Step Id="{step}"/>
+        <Controls PagePattern="Default" PageTitle="Status change">
+            <Control controlType="label" name="Quarantine" enabled="1"/>
+            <Control controlType="combobox" name="FromInventoryStatus" enabled="0"
+                     data="Available||BK-BLK||Blocking" selected="{from_status}"/>
+            <Control controlType="combobox" name="InventStatusId" enabled="1"
+                     data="Available||BK-BLK||Blocking" selected="{selected}"/>
+            <Control controlType="button" name="OK" enabled="1"/>
+            <Control controlType="button" name="Cancel" enabled="1"/>
+        </Controls>
+    </ParentNode>"""
+    page = parse_page(raw)
+    with pytest.raises(ProtocolError, match="read-only"):
+        build_request(page, {"FromInventoryStatus": "Blocking"}, press)
+    if expected_from is None:
+        with pytest.raises(ProtocolError, match="From Status is not an offered option"):
+            build_request(page, values, press)
+        return
+    before, after = [{c["name"]: c for c in controls_of(xml)} for xml in (raw, build_request(page, values, press))]
+    assert after["InventStatusId"] == {**before["InventStatusId"], "data": expected_to}
+    assert after["FromInventoryStatus"] == {**before["FromInventoryStatus"], "data": expected_from}
+    assert after[press] == {**before[press], "data": BUTTON_CLICKED}
+    assert page.control("InventStatusId").data == "Available||BK-BLK||Blocking"
 
 
 @pytest.mark.parametrize("values, press, reason, code", [
